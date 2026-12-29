@@ -9,6 +9,7 @@ const MiniOSDesktop = () => {
   const [terminalOutput, setTerminalOutput] = useState([]);
   const [terminalInput, setTerminalInput] = useState('');
   const [editorContent, setEditorContent] = useState('');
+  const [editorFilePath, setEditorFilePath] = useState('/README.md');
   const [calcDisplay, setCalcDisplay] = useState('');
   const [currentPath, setCurrentPath] = useState('/');
   const [showBootScreen, setShowBootScreen] = useState(true);
@@ -50,7 +51,7 @@ const MiniOSDesktop = () => {
           'tmp': { type: 'dir', children: {} },
           'dev': { type: 'dir', children: {} },
           'proc': { type: 'dir', children: {} },
-          'README.md': { type: 'file', size: 512, content: '# MiniOS V5.0 ULTIMATE\n\nComplete Desktop Operating System\n\nFeatures:\n- Full GUI Desktop\n- Process Management\n- Filesystem\n- Network Stack\n- Multi-tasking\n\nType "help" for commands.' }
+          'README.md': { type: 'file', size: 512, content: '# MiniOS v4.4 Desktop\n\nComplete Desktop Operating System\n\nFeatures:\n- Full GUI Desktop\n- Process Management\n- Filesystem\n- Network Stack\n- Multi-tasking\n\nType "help" for commands.' }
         }
       }
     };
@@ -168,71 +169,156 @@ const MiniOSDesktop = () => {
   };
 
   const closeWindow = (id) => {
-    setWindows(windows.filter(w => w.id !== id));
+    const remaining = windows.filter(w => w.id !== id);
+    setWindows(remaining);
     if (activeWindow === id) {
-      setActiveWindow(windows[windows.length - 2]?.id || null);
+      setActiveWindow(remaining[remaining.length - 1]?.id || null);
     }
   };
 
   const minimizeWindow = (id) => {
-    setWindows(windows.map(w => 
+    setWindows(prev => prev.map(w => 
       w.id === id ? { ...w, minimized: true } : w
     ));
   };
 
   const restoreWindow = (id) => {
-    setWindows(windows.map(w => 
+    setWindows(prev => prev.map(w => 
       w.id === id ? { ...w, minimized: false } : w
     ));
     setActiveWindow(id);
   };
 
   const maximizeWindow = (id) => {
-    setWindows(windows.map(w => 
-      w.id === id ? { 
-        ...w, 
-        maximized: !w.maximized,
-        x: w.maximized ? 100 : 0,
-        y: w.maximized ? 80 : 40,
-        width: w.maximized ? (w.type === 'calculator' ? 400 : 600) : window.innerWidth,
-        height: w.maximized ? (w.type === 'calculator' ? 550 : 500) : window.innerHeight - 80
-      } : w
-    ));
+    setWindows(prev => prev.map(w => {
+      if (w.id !== id) return w;
+      if (w.maximized) {
+        const prevBounds = w.prevBounds || {
+          x: 100,
+          y: 80,
+          width: w.type === 'calculator' ? 400 : 600,
+          height: w.type === 'calculator' ? 550 : 500
+        };
+        return { ...w, maximized: false, ...prevBounds };
+      }
+      return {
+        ...w,
+        maximized: true,
+        prevBounds: { x: w.x, y: w.y, width: w.width, height: w.height },
+        x: 0,
+        y: 40,
+        width: window.innerWidth,
+        height: window.innerHeight - 80
+      };
+    }));
+  };
+
+  const resolvePath = (inputPath, basePath = currentPath) => {
+    if (!inputPath || inputPath === '.') return basePath;
+    const raw = inputPath.startsWith('/') ? inputPath : `${basePath}/${inputPath}`;
+    const parts = [];
+    for (const part of raw.split('/')) {
+      if (!part || part === '.') continue;
+      if (part === '..') parts.pop();
+      else parts.push(part);
+    }
+    return '/' + parts.join('/');
+  };
+
+  const cloneFs = (fs) => JSON.parse(JSON.stringify(fs));
+
+  const getNodeIn = (fs, path) => {
+    if (path === '/') return fs['/'];
+    let cur = fs['/'];
+    for (const part of path.split('/').filter(Boolean)) {
+      if (!cur || !cur.children || !cur.children[part]) return null;
+      cur = cur.children[part];
+    }
+    return cur;
+  };
+
+  const splitParentAndName = (fullPath) => {
+    const parts = fullPath.split('/').filter(Boolean);
+    if (parts.length === 0) return { parentPath: '/', name: '' };
+    const name = parts.pop();
+    return { parentPath: '/' + parts.join('/'), name };
+  };
+
+  const safeCalc = (expr) => {
+    const tokens = expr.match(/(\d+\.?\d*|\.\d+|[+\-*/()])/g);
+    if (!tokens || tokens.join('') !== expr.replace(/\s+/g, '')) return null;
+    let idx = 0;
+    const parseExpr = () => {
+      let left = parseTerm();
+      while (tokens[idx] === '+' || tokens[idx] === '-') {
+        const op = tokens[idx++];
+        const right = parseTerm();
+        left = op === '+' ? left + right : left - right;
+      }
+      return left;
+    };
+    const parseTerm = () => {
+      let left = parseFactor();
+      while (tokens[idx] === '*' || tokens[idx] === '/') {
+        const op = tokens[idx++];
+        const right = parseFactor();
+        if (op === '/' && right === 0) throw new Error('Division by zero');
+        left = op === '*' ? left * right : left / right;
+      }
+      return left;
+    };
+    const parseFactor = () => {
+      if (tokens[idx] === '-') { idx++; return -parseFactor(); }
+      if (tokens[idx] === '+') { idx++; return parseFactor(); }
+      if (tokens[idx] === '(') {
+        idx++;
+        const val = parseExpr();
+        if (tokens[idx] !== ')') throw new Error('Mismatched parenthesis');
+        idx++;
+        return val;
+      }
+      const num = Number(tokens[idx++]);
+      if (Number.isNaN(num)) throw new Error('Invalid number');
+      return num;
+    };
+    const result = parseExpr();
+    if (idx !== tokens.length) throw new Error('Unexpected token');
+    return result;
   };
 
   const executeCommand = (cmd) => {
     const output = [...terminalOutput];
     output.push({ type: 'input', text: `user@minios:${currentPath}$ ${cmd}` });
     
-    const [command, ...args] = cmd.trim().split(' ');
+    const parts = cmd.trim().split(/\s+/).filter(Boolean);
+    const [command, ...args] = parts;
     
     const commands = {
       help: () => {
         output.push({ type: 'output', text: 'Available commands:' });
         output.push({ type: 'output', text: '  help, ls, cd, pwd, cat, mkdir, touch, rm' });
-        output.push({ type: 'output', text: '  ps, top, kill, neofetch, sysinfo' });
+        output.push({ type: 'output', text: '  ps, top, kill, neofetch, sysinfo, calc' });
         output.push({ type: 'output', text: '  ifconfig, netstat, ping' });
         output.push({ type: 'output', text: '  clear, date, uptime, uname, whoami' });
       },
       ls: () => {
-        const dir = getDirectory(currentPath);
+        const target = args[0] ? resolvePath(args[0]) : currentPath;
+        const dir = getDirectory(target);
         if (dir && dir.children) {
           Object.keys(dir.children).forEach(name => {
             const item = dir.children[name];
             const icon = item.type === 'dir' ? '📁' : '📄';
             output.push({ type: 'output', text: `${icon} ${name}` });
           });
+        } else {
+          output.push({ type: 'error', text: `ls: ${args[0] || currentPath}: No such directory` });
         }
       },
       cd: () => {
         if (!args[0] || args[0] === '/') {
           setCurrentPath('/');
-        } else if (args[0] === '..') {
-          const parts = currentPath.split('/').filter(p => p);
-          parts.pop();
-          setCurrentPath('/' + parts.join('/'));
         } else {
-          const newPath = currentPath === '/' ? `/${args[0]}` : `${currentPath}/${args[0]}`;
+          const newPath = resolvePath(args[0]);
           const dir = getDirectory(newPath);
           if (dir && dir.type === 'dir') {
             setCurrentPath(newPath);
@@ -248,12 +334,71 @@ const MiniOSDesktop = () => {
         if (!args[0]) {
           output.push({ type: 'error', text: 'cat: missing operand' });
         } else {
-          const file = getDirectory(`${currentPath}/${args[0]}`);
+          const file = getDirectory(resolvePath(args[0]));
           if (file && file.type === 'file') {
             output.push({ type: 'output', text: file.content || '(empty file)' });
           } else {
             output.push({ type: 'error', text: `cat: ${args[0]}: No such file` });
           }
+        }
+      },
+      mkdir: () => {
+        if (!args[0]) {
+          output.push({ type: 'error', text: 'mkdir: missing operand' });
+          return;
+        }
+        const target = resolvePath(args[0]);
+        const { parentPath, name } = splitParentAndName(target);
+        const nextFs = cloneFs(fileSystem);
+        const parent = getNodeIn(nextFs, parentPath);
+        if (!parent || parent.type !== 'dir' || !name) {
+          output.push({ type: 'error', text: `mkdir: cannot create directory '${args[0]}'` });
+        } else if (parent.children[name]) {
+          output.push({ type: 'error', text: `mkdir: '${args[0]}': File exists` });
+        } else {
+          parent.children[name] = { type: 'dir', children: {} };
+          setFileSystem(nextFs);
+          output.push({ type: 'output', text: `Created directory: ${target}` });
+        }
+      },
+      touch: () => {
+        if (!args[0]) {
+          output.push({ type: 'error', text: 'touch: missing operand' });
+          return;
+        }
+        const target = resolvePath(args[0]);
+        const { parentPath, name } = splitParentAndName(target);
+        const nextFs = cloneFs(fileSystem);
+        const parent = getNodeIn(nextFs, parentPath);
+        if (!parent || parent.type !== 'dir' || !name) {
+          output.push({ type: 'error', text: `touch: cannot touch '${args[0]}'` });
+        } else {
+          if (!parent.children[name]) {
+            parent.children[name] = { type: 'file', size: 0, content: '' };
+          }
+          setFileSystem(nextFs);
+          output.push({ type: 'output', text: `Touched: ${target}` });
+        }
+      },
+      rm: () => {
+        if (!args[0]) {
+          output.push({ type: 'error', text: 'rm: missing operand' });
+          return;
+        }
+        const target = resolvePath(args[0]);
+        if (target === '/') {
+          output.push({ type: 'error', text: 'rm: cannot remove root directory' });
+          return;
+        }
+        const { parentPath, name } = splitParentAndName(target);
+        const nextFs = cloneFs(fileSystem);
+        const parent = getNodeIn(nextFs, parentPath);
+        if (!parent || !parent.children || !parent.children[name]) {
+          output.push({ type: 'error', text: `rm: '${args[0]}': No such file or directory` });
+        } else {
+          delete parent.children[name];
+          setFileSystem(nextFs);
+          output.push({ type: 'output', text: `Removed: ${target}` });
         }
       },
       ps: () => {
@@ -263,6 +408,43 @@ const MiniOSDesktop = () => {
           output.push({ type: 'output', text: `${proc.pid.toString().padEnd(5)} ${proc.user.padEnd(8)} ${proc.state.padEnd(10)} ${proc.cpu}%    ${proc.mem}KB  ${proc.name}` });
         });
       },
+      top: () => {
+        output.push({ type: 'output', text: `CPU: ${systemStats.cpu}% | MEM: ${systemStats.mem}% | DISK: ${systemStats.disk}% | Tasks: ${processes.length}` });
+        output.push({ type: 'output', text: 'PID   USER     STATE      CPU   MEM    COMMAND' });
+        [...processes].sort((a, b) => b.cpu - a.cpu).forEach(proc => {
+          output.push({ type: 'output', text: `${proc.pid.toString().padEnd(5)} ${proc.user.padEnd(8)} ${proc.state.padEnd(10)} ${proc.cpu}%    ${proc.mem}KB  ${proc.name}` });
+        });
+      },
+      kill: () => {
+        const pid = parseInt(args[0], 10);
+        if (Number.isNaN(pid)) {
+          output.push({ type: 'error', text: 'kill: usage: kill <pid>' });
+        } else if (pid <= 1) {
+          output.push({ type: 'error', text: `kill: cannot terminate protected system PID ${pid}` });
+        } else if (!processes.some(p => p.pid === pid)) {
+          output.push({ type: 'error', text: `kill: (${pid}) - No such process` });
+        } else {
+          setProcesses(prev => prev.filter(p => p.pid !== pid));
+          output.push({ type: 'output', text: `Terminated process ${pid}` });
+        }
+      },
+      sysinfo: () => {
+        output.push({ type: 'output', text: `MiniOS v4.4.0 Desktop | CPU: ${systemStats.cpu}% | MEM: ${systemStats.mem}% | DISK: ${systemStats.disk}% | Windows: ${windows.length}` });
+      },
+      calc: () => {
+        const expr = args.join(' ');
+        if (!expr) {
+          output.push({ type: 'error', text: 'calc: usage: calc <expression>' });
+          return;
+        }
+        try {
+          const val = safeCalc(expr);
+          if (val === null) output.push({ type: 'error', text: `calc: invalid expression '${expr}'` });
+          else output.push({ type: 'output', text: `${expr} = ${val}` });
+        } catch (err) {
+          output.push({ type: 'error', text: `calc: ${err.message}` });
+        }
+      },
       neofetch: () => {
         output.push({ type: 'output', text: '   ___  ___  _        _  ___   ___ ' });
         output.push({ type: 'output', text: '  |  \\/  | (_)      (_)/ _ \\ / __|' });
@@ -270,9 +452,9 @@ const MiniOSDesktop = () => {
         output.push({ type: 'output', text: '  |_|  |_| | | \'_ \\| || |_| ||___/' });
         output.push({ type: 'output', text: '          |_|_| |_||_| \\___/      ' });
         output.push({ type: 'output', text: '' });
-        output.push({ type: 'output', text: '  OS: MiniOS V5.0 ULTIMATE Desktop' });
-        output.push({ type: 'output', text: '  Kernel: 5.0.0-ultimate-gui' });
-        output.push({ type: 'output', text: '  Shell: WebTerminal 5.0' });
+        output.push({ type: 'output', text: '  OS: MiniOS v4.4 Desktop' });
+        output.push({ type: 'output', text: '  Kernel: 4.4.0-treeos-gui' });
+        output.push({ type: 'output', text: '  Shell: WebTerminal 4.4' });
         output.push({ type: 'output', text: '  Resolution: 1920x1080' });
         output.push({ type: 'output', text: '  CPU: JavaScript V8 Engine' });
         output.push({ type: 'output', text: `  Memory: ${systemStats.mem}% used` });
@@ -283,8 +465,20 @@ const MiniOSDesktop = () => {
           output.push({ type: 'output', text: `\n${iface.name}: ${iface.status}` });
           output.push({ type: 'output', text: `  inet ${iface.ip}` });
           output.push({ type: 'output', text: `  ether ${iface.mac}` });
-          output.push({ type: 'output', text: `  type: ${iface.type}` });
+          output.push({ type: 'output', text: `  type ${iface.type}` });
         });
+      },
+      netstat: () => {
+        output.push({ type: 'output', text: 'Proto Local Address          Foreign Address        State' });
+        output.push({ type: 'output', text: 'tcp   127.0.0.1:8080         0.0.0.0:*              LISTEN' });
+        output.push({ type: 'output', text: 'tcp   192.168.1.100:49152    192.168.1.1:443        ESTABLISHED' });
+      },
+      ping: () => {
+        const host = args[0] || '127.0.0.1';
+        output.push({ type: 'output', text: `PING ${host} (56 data bytes):` });
+        output.push({ type: 'output', text: `64 bytes from ${host}: icmp_seq=1 ttl=64 time=0.42 ms` });
+        output.push({ type: 'output', text: `64 bytes from ${host}: icmp_seq=2 ttl=64 time=0.38 ms` });
+        output.push({ type: 'output', text: `2 packets transmitted, 2 received, 0% packet loss` });
       },
       clear: () => {
         setTerminalOutput([]);
@@ -297,14 +491,14 @@ const MiniOSDesktop = () => {
         output.push({ type: 'output', text: 'up 2:34:56, 1 user, load average: 0.45, 0.38, 0.32' });
       },
       uname: () => {
-        output.push({ type: 'output', text: 'MiniOS 5.0.0-ultimate x86_64' });
+        output.push({ type: 'output', text: 'MiniOS 4.4.0-treeos x86_64' });
       },
       whoami: () => {
         output.push({ type: 'output', text: 'user' });
       }
     };
 
-    if (cmd === 'clear') {
+    if (command === 'clear') {
       setTerminalOutput([]);
       setTerminalInput('');
       return;
@@ -412,7 +606,7 @@ const MiniOSDesktop = () => {
     const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
 
     const handleMouseDown = (e) => {
-      if (e.target.closest('.window-controls')) return;
+      if (e.target.closest('.window-controls') || win.maximized) return;
       setIsDragging(true);
       setDragOffset({
         x: e.clientX - win.x,
@@ -421,31 +615,27 @@ const MiniOSDesktop = () => {
       setActiveWindow(win.id);
     };
 
-    const handleMouseMove = (e) => {
-      if (!isDragging) return;
-      setWindows(windows.map(w => 
-        w.id === win.id ? {
-          ...w,
-          x: e.clientX - dragOffset.x,
-          y: e.clientY - dragOffset.y
-        } : w
-      ));
-    };
-
-    const handleMouseUp = () => {
-      setIsDragging(false);
-    };
-
     useEffect(() => {
-      if (isDragging) {
-        document.addEventListener('mousemove', handleMouseMove);
-        document.addEventListener('mouseup', handleMouseUp);
-        return () => {
-          document.removeEventListener('mousemove', handleMouseMove);
-          document.removeEventListener('mouseup', handleMouseUp);
-        };
-      }
-    }, [isDragging]);
+      if (!isDragging) return;
+      const handleMouseMove = (e) => {
+        setWindows(prev => prev.map(w => 
+          w.id === win.id ? {
+            ...w,
+            x: Math.max(0, e.clientX - dragOffset.x),
+            y: Math.max(0, e.clientY - dragOffset.y)
+          } : w
+        ));
+      };
+      const handleMouseUp = () => {
+        setIsDragging(false);
+      };
+      document.addEventListener('mousemove', handleMouseMove);
+      document.addEventListener('mouseup', handleMouseUp);
+      return () => {
+        document.removeEventListener('mousemove', handleMouseMove);
+        document.removeEventListener('mouseup', handleMouseUp);
+      };
+    }, [isDragging, dragOffset, win.id]);
 
     if (win.minimized) return null;
 
@@ -495,10 +685,34 @@ const MiniOSDesktop = () => {
           {win.type === 'files' && (
             <div className="flex flex-col h-full">
               <div className="flex gap-2 p-3 bg-gray-800 border-b border-gray-700">
-                <button className="px-3 py-1 bg-gray-700 hover:bg-gray-600 rounded text-sm text-gray-300">← Back</button>
-                <button className="px-3 py-1 bg-gray-700 hover:bg-gray-600 rounded text-sm text-gray-300">Forward →</button>
-                <button className="px-3 py-1 bg-gray-700 hover:bg-gray-600 rounded text-sm text-gray-300">🔄 Refresh</button>
-                <button className="px-3 py-1 bg-cyan-600 hover:bg-cyan-700 rounded text-sm text-white">📁 New Folder</button>
+                <button
+                  onClick={() => setCurrentPath(resolvePath('..', currentPath))}
+                  className="px-3 py-1 bg-gray-700 hover:bg-gray-600 rounded text-sm text-gray-300"
+                >← Back</button>
+                <button
+                  onClick={() => setCurrentPath('/')}
+                  className="px-3 py-1 bg-gray-700 hover:bg-gray-600 rounded text-sm text-gray-300"
+                >🏠 Root</button>
+                <button
+                  onClick={() => setFileSystem(prev => ({ ...prev }))}
+                  className="px-3 py-1 bg-gray-700 hover:bg-gray-600 rounded text-sm text-gray-300"
+                >🔄 Refresh</button>
+                <button
+                  onClick={() => {
+                    const nextFs = cloneFs(fileSystem);
+                    const dir = getNodeIn(nextFs, currentPath);
+                    if (dir && dir.children) {
+                      let idx = 1;
+                      let folderName = 'NewFolder';
+                      while (dir.children[folderName]) {
+                        folderName = `NewFolder_${idx++}`;
+                      }
+                      dir.children[folderName] = { type: 'dir', children: {} };
+                      setFileSystem(nextFs);
+                    }
+                  }}
+                  className="px-3 py-1 bg-cyan-600 hover:bg-cyan-700 rounded text-sm text-white"
+                >📁 New Folder</button>
               </div>
               <div className="px-4 py-2 bg-gray-800/50 text-green-400 font-mono text-sm border-b border-gray-700">
                 {currentPath}
@@ -506,7 +720,20 @@ const MiniOSDesktop = () => {
               <div className="p-4 flex-1">
                 <div className="grid grid-cols-4 gap-4">
                   {getDirectory(currentPath)?.children && Object.entries(getDirectory(currentPath).children).map(([name, item]) => (
-                    <div key={name} className="flex flex-col items-center p-3 hover:bg-gray-800 rounded cursor-pointer transition-colors">
+                    <div
+                      key={name}
+                      onDoubleClick={() => {
+                        const targetPath = resolvePath(name, currentPath);
+                        if (item.type === 'dir') {
+                          setCurrentPath(targetPath);
+                        } else {
+                          setEditorFilePath(targetPath);
+                          setEditorContent(item.content || '');
+                          createWindow('editor', `Text Editor - ${name}`);
+                        }
+                      }}
+                      className="flex flex-col items-center p-3 hover:bg-gray-800 rounded cursor-pointer transition-colors"
+                    >
                       {item.type === 'dir' ? <Folder className="w-12 h-12 text-cyan-400" /> : <File className="w-12 h-12 text-gray-400" />}
                       <span className="text-sm text-gray-300 mt-2">{name}</span>
                     </div>
@@ -519,7 +746,7 @@ const MiniOSDesktop = () => {
           {win.type === 'terminal' && (
             <div className="p-4 h-full flex flex-col bg-black font-mono text-sm">
               <div className="flex-1 overflow-auto mb-2">
-                <div className="text-green-400 mb-2">MiniOS v5.0 Terminal</div>
+                <div className="text-green-400 mb-2">MiniOS v4.4 Terminal</div>
                 <div className="text-gray-300 mb-2">Type 'help' for available commands</div>
                 <div className="mb-2">&nbsp;</div>
                 {terminalOutput.map((line, i) => (
@@ -538,7 +765,7 @@ const MiniOSDesktop = () => {
                   type="text"
                   value={terminalInput}
                   onChange={(e) => setTerminalInput(e.target.value)}
-                  onKeyPress={(e) => {
+                  onKeyDown={(e) => {
                     if (e.key === 'Enter') {
                       executeCommand(terminalInput);
                     }
@@ -552,10 +779,32 @@ const MiniOSDesktop = () => {
 
           {win.type === 'editor' && (
             <div className="flex flex-col h-full">
-              <div className="flex gap-2 p-3 bg-gray-800 border-b border-gray-700">
-                <button className="px-3 py-1 bg-gray-700 hover:bg-gray-600 rounded text-sm text-gray-300">New</button>
-                <button className="px-3 py-1 bg-gray-700 hover:bg-gray-600 rounded text-sm text-gray-300">Open</button>
-                <button className="px-3 py-1 bg-cyan-600 hover:bg-cyan-700 rounded text-sm text-white">Save</button>
+              <div className="flex items-center gap-2 p-3 bg-gray-800 border-b border-gray-700">
+                <button
+                  onClick={() => { setEditorFilePath('/untitled.txt'); setEditorContent(''); }}
+                  className="px-3 py-1 bg-gray-700 hover:bg-gray-600 rounded text-sm text-gray-300"
+                >New</button>
+                <button
+                  onClick={() => {
+                    const target = getDirectory(editorFilePath || '/README.md');
+                    if (target && target.type === 'file') setEditorContent(target.content || '');
+                  }}
+                  className="px-3 py-1 bg-gray-700 hover:bg-gray-600 rounded text-sm text-gray-300"
+                >Open</button>
+                <button
+                  onClick={() => {
+                    const savePath = editorFilePath || '/untitled.txt';
+                    const { parentPath, name } = splitParentAndName(savePath);
+                    const nextFs = cloneFs(fileSystem);
+                    const parent = getNodeIn(nextFs, parentPath);
+                    if (parent && parent.type === 'dir' && name) {
+                      parent.children[name] = { type: 'file', size: editorContent.length, content: editorContent };
+                      setFileSystem(nextFs);
+                    }
+                  }}
+                  className="px-3 py-1 bg-cyan-600 hover:bg-cyan-700 rounded text-sm text-white"
+                >Save</button>
+                <span className="ml-auto text-xs font-mono text-gray-400">{editorFilePath}</span>
               </div>
               <textarea
                 value={editorContent}
@@ -733,11 +982,11 @@ const MiniOSDesktop = () => {
                   <div className="space-y-2">
                     <div className="flex justify-between items-center py-2 border-b border-gray-700">
                       <span className="text-gray-300">OS Version</span>
-                      <span className="text-green-400">MiniOS V5.0</span>
+                      <span className="text-green-400">MiniOS v4.4</span>
                     </div>
                     <div className="flex justify-between items-center py-2 border-b border-gray-700">
                       <span className="text-gray-300">Kernel</span>
-                      <span className="text-green-400">5.0.0-ultimate</span>
+                      <span className="text-green-400">4.4.0-treeos</span>
                     </div>
                     <div className="flex justify-between items-center py-2 border-b border-gray-700">
                       <span className="text-gray-300">Memory</span>
@@ -756,7 +1005,7 @@ const MiniOSDesktop = () => {
           {win.type === 'about' && (
             <div className="p-6 text-center">
               <div className="text-6xl mb-4">⚡</div>
-              <h2 className="text-2xl text-cyan-400 mb-2">MiniOS V5.0 ULTIMATE</h2>
+              <h2 className="text-2xl text-cyan-400 mb-2">MiniOS v4.4 Desktop</h2>
               <p className="text-gray-400 mb-4">Complete Desktop Operating System</p>
               <div className="bg-gray-800 p-4 rounded-lg text-left space-y-2 mb-4">
                 <div className="text-green-400">✓ Full GUI Desktop Environment</div>
@@ -784,7 +1033,7 @@ const MiniOSDesktop = () => {
   if (showBootScreen) {
     return (
       <div className="w-full h-screen bg-black flex flex-col items-center justify-center text-green-400 font-mono">
-        <div className="text-6xl mb-8 animate-pulse">⚡ MiniOS v5.0</div>
+        <div className="text-6xl mb-8 animate-pulse">⚡ MiniOS v4.4</div>
         <div className="text-xl mb-2">ULTIMATE Desktop Edition</div>
         <div className="text-sm mb-8 text-gray-500">Booting Complete Operating System...</div>
         <div className="w-96 h-8 bg-gray-800 border-2 border-green-400 rounded overflow-hidden">
@@ -943,7 +1192,7 @@ const MiniOSDesktop = () => {
         {showStartMenu && (
           <div className="absolute left-4 bottom-16 bg-gray-900/98 backdrop-blur-sm border-2 border-cyan-500 rounded-xl shadow-2xl p-4 w-96 z-50">
             <div className="mb-4">
-              <h3 className="text-cyan-400 font-bold text-lg mb-1">MiniOS v5.0</h3>
+              <h3 className="text-cyan-400 font-bold text-lg mb-1">MiniOS v4.4</h3>
               <p className="text-gray-500 text-sm mb-3">ULTIMATE Desktop Edition</p>
               <div className="bg-gray-800 px-3 py-2 rounded-lg mb-3">
                 <input 
@@ -1021,7 +1270,7 @@ const MiniOSDesktop = () => {
             </div>
             <div className="border-t border-gray-700 pt-3">
               <div className="text-xs text-gray-500 text-center">
-                MiniOS V5.0 ULTIMATE - Complete Desktop OS
+                MiniOS v4.4 - Complete Desktop OS
               </div>
             </div>
           </div>
@@ -1033,7 +1282,7 @@ const MiniOSDesktop = () => {
         <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
           <div className="bg-gray-900/90 backdrop-blur-sm border-2 border-cyan-500 rounded-xl p-8 text-center animate-pulse">
             <div className="text-6xl mb-4">⚡</div>
-            <h1 className="text-3xl text-cyan-400 font-bold mb-2">MiniOS V5.0 ULTIMATE</h1>
+            <h1 className="text-3xl text-cyan-400 font-bold mb-2">MiniOS v4.4 Desktop</h1>
             <p className="text-gray-400 mb-4">Complete Desktop Operating System</p>
             <p className="text-sm text-green-400">Double-click desktop icons or use Start menu!</p>
             <div className="mt-4 text-xs text-gray-500 space-y-1">
