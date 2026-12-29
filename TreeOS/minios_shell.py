@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MiniOS Enhanced System Monitor and Shell v4.2
+MiniOS Enhanced System Monitor and Shell v2.0
 Công cụ giám sát và quản lý hệ thống nâng cao cho MiniOS
 """
 
@@ -142,7 +142,7 @@ class SystemMonitor:
         # Header
         print(Colors.CYAN + Colors.BOLD)
         print("╔" + "═" * 78 + "╗")
-        print("║" + " " * 25 + "MiniOS System Monitor v4.2" + " " * 27 + "║")
+        print("║" + " " * 25 + "MiniOS System Monitor v2.0" + " " * 27 + "║")
         print("╚" + "═" * 78 + "╝")
         print(Colors.RESET)
         
@@ -458,7 +458,7 @@ class MiniOSShell:
             'USER': 'root',
             'HOME': '/home',
             'SHELL': '/bin/minios_shell',
-            'OS': 'MiniOS v4.2.0',
+            'OS': 'MiniOS v4.3.0',
             'PATH': '/bin:/usr/bin',
         }
         
@@ -483,7 +483,7 @@ class MiniOSShell:
 ║     ██║ ╚═╝ ██║██║██║ ╚████║██║    ╚██████╔╝███████║                     ║
 ║     ╚═╝     ╚═╝╚═╝╚═╝  ╚═══╝╚═╝     ╚═════╝ ╚══════╝                     ║
 ║                                                                            ║
-║                  Enhanced Shell v4.2 - All Systems Online                 ║
+║                  Enhanced Shell v4.3 - All Systems Online                 ║
 ║                                                                            ║
 ╚════════════════════════════════════════════════════════════════════════════╝
 {Colors.RESET}
@@ -584,11 +584,11 @@ Type {Colors.YELLOW}'help'{Colors.RESET} for available commands or {Colors.YELLO
         disk = self.monitor.get_disk_info()
         
         print(f"\n{Colors.CYAN}{Colors.BOLD}╔═══════════════════════════════════════════════════════════╗")
-        print("║           MiniOS System Information v4.2                  ║")
+        print("║           MiniOS System Information v4.3                  ║")
         print(f"╚═══════════════════════════════════════════════════════════╝{Colors.RESET}")
-        print(f"\n{Colors.BOLD}OS:{Colors.RESET}           MiniOS v4.2.0 Enhanced")
+        print(f"\n{Colors.BOLD}OS:{Colors.RESET}           MiniOS v4.3.0 Enhanced")
         print(f"{Colors.BOLD}Architecture:{Colors.RESET} x86 (32-bit)")
-        print(f"{Colors.BOLD}Kernel:{Colors.RESET}       4.2.0-enhanced")
+        print(f"{Colors.BOLD}Kernel:{Colors.RESET}       4.3.0-enhanced")
         print(f"{Colors.BOLD}Build Date:{Colors.RESET}   {datetime.now().strftime('%Y-%m-%d')}")
         print(f"{Colors.BOLD}Uptime:{Colors.RESET}       {self.monitor.get_uptime()}")
         print(f"{Colors.BOLD}Processes:{Colors.RESET}    {self.process_manager.get_process_count()}")
@@ -616,7 +616,7 @@ Type {Colors.YELLOW}'help'{Colors.RESET} for available commands or {Colors.YELLO
     
     def cmd_about(self, args):
         """About"""
-        print(f"\n{Colors.CYAN}{Colors.BOLD}MiniOS Shell v4.2{Colors.RESET} - host-side simulator of the MiniOS command shell.")
+        print(f"\n{Colors.CYAN}{Colors.BOLD}MiniOS Shell v4.3{Colors.RESET} - host-side simulator of the MiniOS command shell.")
         print("The real kernel lives in Kernel.c; build it with 'make' and run 'make run'.\n")
     
     def cmd_date(self, args):
@@ -625,7 +625,7 @@ Type {Colors.YELLOW}'help'{Colors.RESET} for available commands or {Colors.YELLO
     
     def cmd_uname(self, args):
         """uname"""
-        print("MiniOS 4.2.0 i686 MiniOS-Shell" if args and args[0] == '-a' else "MiniOS")
+        print("MiniOS 4.3.0 i686 MiniOS-Shell" if args and args[0] == '-a' else "MiniOS")
     
     def cmd_kill(self, args):
         """Kill process"""

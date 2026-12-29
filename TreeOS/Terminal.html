@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>MiniOS v3.0 Ultimate Terminal</title>
+    <title>MiniOS v4.3 Ultimate Terminal</title>
     <style>
         * {
             margin: 0;
@@ -386,7 +386,7 @@
         <div class="header">
             <h1>
                 <span class="logo">⚡</span>
-                MiniOS v3.0 Ultimate Terminal
+                MiniOS v4.3 Ultimate Terminal
             </h1>
             <div class="system-stats">
                 <div class="stat">
@@ -537,7 +537,7 @@
                             'proc': { type: 'dir', permissions: 'dr-xr-xr-x', owner: 'root', group: 'root', modified: new Date(), children: {
                                 'cpuinfo': { type: 'file', size: 512, permissions: '-r--r--r--', owner: 'root', group: 'root', modified: new Date(), content: 'processor: 0\nmodel name: MiniOS Virtual CPU\n' }
                             } },
-                            'README.md': { type: 'file', size: 512, permissions: '-rw-r--r--', owner: 'root', group: 'root', modified: new Date(), content: '# MiniOS v3.0\n\nWelcome to MiniOS Ultimate!\n\nAn advanced educational operating system with full features.\n\n## Features\n- Memory Management\n- Process Scheduling\n- Filesystem (VFS)\n- Network Stack\n- User Management\n- And much more!\n\nType "help" for available commands.\n' }
+                            'README.md': { type: 'file', size: 512, permissions: '-rw-r--r--', owner: 'root', group: 'root', modified: new Date(), content: '# MiniOS v4.3\n\nWelcome to MiniOS Ultimate!\n\nAn advanced educational operating system with full features.\n\n## Features\n- Memory Management\n- Process Scheduling\n- Filesystem (VFS)\n- Network Stack\n- User Management\n- And much more!\n\nType "help" for available commands.\n' }
                         }
                     }
                 };
@@ -689,7 +689,7 @@
 ║     ██║ ╚═╝ ██║██║██║ ╚████║██║    ╚██████╔╝███████║                     ║
 ║     ╚═╝     ╚═╝╚═╝╚═╝  ╚═══╝╚═╝     ╚═════╝ ╚══════╝                     ║
 ║                                                                            ║
-║                    Ultimate Web Terminal v3.0                              ║
+║                    Ultimate Web Terminal v4.3                              ║
 ║                                                                            ║
 ╚════════════════════════════════════════════════════════════════════════════╝
                 `;
@@ -773,7 +773,7 @@
                 const longFormat = args.includes('-l') || args.includes('--long');
                 const human = args.includes('-h') || args.includes('--human-readable');
                 
-                const path = args.find(a => !a.startsWith('-')) || this.currentDir;
+                const path = this.resolvePath(args.find(a => !a.startsWith('-')) || this.currentDir);
                 const dir = this.getDirectory(path);
                 
                 if (!dir || dir.type !== 'dir') {
@@ -801,7 +801,7 @@
                     for (const [name, item] of Object.entries(dir.children)) {
                         if (!showAll && name.startsWith('.')) continue;
                         
-                        const icon = item.type === 'dir' ? '<span class="dir-icon">📁</span>' : '<span class="file-icon">📄</span>';
+                        const icon = item.type === 'dir' ? '📁' : '📄';
                         const color = item.type === 'dir' ? 'info' : 'success';
                         this.print(`${icon} ${name}`, color);
                     }
@@ -868,11 +868,11 @@
                 const art = `
     ╔═══════════╗
     ║  MiniOS   ║     ${this.currentUser}@minios
-    ║   v3.0    ║     ──────────────────
-    ║  Ultimate ║     OS: MiniOS v3.0 Ultimate
-    ╚═══════════╝     Kernel: 3.0.0-ultimate
+    ║   v4.3    ║     ──────────────────
+    ║  Ultimate ║     OS: MiniOS v4.3 Ultimate
+    ╚═══════════╝     Kernel: 4.3.0-ultimate
                       Uptime: ${this.getUptime()}
-                      Shell: WebTerminal 3.0
+                      Shell: WebTerminal 4.3
                       Resolution: ${window.innerWidth}x${window.innerHeight}
                       Terminal: HTML5/JavaScript
                       CPU: JavaScript Engine (V8)
@@ -885,7 +885,7 @@
 
             cmdMatrix(args) {
                 this.print('🌟 Entering Matrix mode...', 'success');
-                const duration = parseInt(args[0]) || 20;
+                const duration = Math.min(Math.max(parseInt(args[0], 10) || 20, 1), 100);
                 const chars = '01アイウエオカキクケコサシスセソタチツテトナニヌネノABCDEFGHIJKLMNOP';
                 
                 for (let i = 0; i < duration; i++) {
@@ -903,11 +903,15 @@
             }
 
             cmdTree(args) {
-                const path = args[0] || this.currentDir;
-                const depth = parseInt(args[1]) || 3;
-                
+                const path = this.resolvePath(args[0] || this.currentDir);
+                const depth = Math.min(Math.max(parseInt(args[1], 10) || 3, 1), 10);
+                const dir = this.getDirectory(path);
+                if (!dir || dir.type !== 'dir') {
+                    this.print(`tree: ${args[0] || path}: No such directory`, 'error');
+                    return;
+                }
                 this.print('\n' + path, 'highlight');
-                this.printTree(this.getDirectory(path), '', true, 0, depth);
+                this.printTree(dir, '', true, 0, depth);
                 this.print('');
             }
 
@@ -935,9 +939,9 @@
                 this.print('╚════════════════════════════════════════════════════════════╝', 'info');
                 
                 const info = [
-                    ['OS Name', 'MiniOS v3.0 Ultimate'],
+                    ['OS Name', 'MiniOS v4.3 Ultimate'],
                     ['Architecture', 'x86_64 (64-bit)'],
-                    ['Kernel', '3.0.0-ultimate'],
+                    ['Kernel', '4.3.0-ultimate'],
                     ['Build Date', new Date().toISOString().split('T')[0]],
                     ['Uptime', this.getUptime()],
                     ['Hostname', 'minios'],
@@ -947,7 +951,7 @@
                     ['Memory Usage', this.systemStats.mem + '%'],
                     ['Disk Usage', this.systemStats.disk + '%'],
                     ['Network Status', this.systemStats.net + '%'],
-                    ['Shell', 'WebTerminal 3.0'],
+                    ['Shell', 'WebTerminal 4.3'],
                     ['Theme', this.theme]
                 ];
                 
@@ -963,29 +967,25 @@
             }
 
             cmdCd(args) {
-                if (!args[0] || args[0] === '~') {
-                    this.currentDir = this.users[this.currentUser].home;
-                } else if (args[0] === '..') {
-                    if (this.currentDir !== '/') {
-                        const parts = this.currentDir.split('/').filter(p => p);
-                        parts.pop();
-                        this.currentDir = '/' + parts.join('/');
-                        if (this.currentDir !== '/' && !this.currentDir.endsWith('/')) {
-                            this.currentDir += '/';
-                        }
+                const prev = this.currentDir;
+                if (args[0] === '-') {
+                    if (!this.oldDir) {
+                        this.print('cd: OLDPWD not set', 'warning');
+                        return;
                     }
-                } else if (args[0] === '-') {
-                    // Go back to previous directory (not implemented yet)
-                    this.print('cd: OLDPWD not set', 'warning');
-                } else {
-                    const newPath = args[0].startsWith('/') ? args[0] : this.currentDir + args[0];
-                    const dir = this.getDirectory(newPath);
-                    if (!dir || dir.type !== 'dir') {
-                        this.print(`cd: ${args[0]}: No such directory`, 'error');
-                    } else {
-                        this.currentDir = newPath.endsWith('/') ? newPath : newPath + '/';
-                    }
+                    this.currentDir = this.oldDir;
+                    this.oldDir = prev;
+                    this.print(this.currentDir, 'info');
+                    return;
                 }
+                const target = this.resolvePath(args[0] || '~');
+                const dir = this.getDirectory(target);
+                if (!dir || dir.type !== 'dir') {
+                    this.print(`cd: ${args[0]}: No such directory`, 'error');
+                    return;
+                }
+                this.oldDir = prev;
+                this.currentDir = target === '/' ? '/' : target + '/';
             }
 
             cmdCat(args) {
@@ -994,7 +994,7 @@
                     return;
                 }
                 
-                const file = this.getDirectory(this.currentDir + args[0]);
+                const file = this.getDirectory(this.resolvePath(args[0]));
                 if (!file) {
                     this.print(`cat: ${args[0]}: No such file`, 'error');
                 } else if (file.type === 'dir') {
@@ -1068,6 +1068,10 @@
                 const recursive = args.includes('-r') || args.includes('-rf') || args.includes('--recursive');
                 const force = args.includes('-f') || args.includes('-rf') || args.includes('--force');
                 const name = args.find(a => !a.startsWith('-'));
+                if (!name) {
+                    this.print('rm: missing operand', 'error');
+                    return;
+                }
                 
                 const dir = this.getDirectory(this.currentDir);
                 
@@ -1110,9 +1114,9 @@
                 const showAll = args.includes('-a') || args.includes('--all');
                 
                 if (showAll) {
-                    this.print('MiniOS minios 3.0.0-ultimate x86_64 GNU/Linux');
+                    this.print('MiniOS minios 4.3.0-ultimate x86_64 GNU/Linux');
                 } else if (args.includes('-r')) {
-                    this.print('3.0.0-ultimate');
+                    this.print('4.3.0-ultimate');
                 } else if (args.includes('-m')) {
                     this.print('x86_64');
                 } else {
@@ -1312,7 +1316,7 @@
                 
                 const pattern = args[0];
                 const filename = args[1];
-                const file = this.getDirectory(this.currentDir + filename);
+                const file = this.getDirectory(this.resolvePath(filename));
                 
                 if (!file || file.type === 'dir') {
                     this.print(`grep: ${filename}: No such file`, 'error');
@@ -1397,9 +1401,9 @@
                 this.print('\n╔════════════════════════════════════════════════════════════╗', 'info');
                 this.print('║              MiniOS Version Information                    ║', 'info');
                 this.print('╚════════════════════════════════════════════════════════════╝', 'info');
-                this.print('\nMiniOS Ultimate Terminal v3.0', 'success');
+                this.print('\nMiniOS Ultimate Terminal v4.3', 'success');
                 this.print('Build: 2024-11-01 (Ultimate Edition)', 'info');
-                this.print('Kernel: 3.0.0-ultimate x86_64', 'info');
+                this.print('Kernel: 4.3.0-ultimate x86_64', 'info');
                 this.print('Browser: ' + navigator.userAgent.split(' ').slice(-1)[0], 'info');
                 this.print('JavaScript Engine: V8', 'info');
                 this.print('\n© 2024 MiniOS Project. All rights reserved.', 'warning');
@@ -1411,7 +1415,7 @@
                 this.print('\n╔════════════════════════════════════════════════════════════╗', 'info');
                 this.print('║              About MiniOS                                  ║', 'info');
                 this.print('╚════════════════════════════════════════════════════════════╝', 'info');
-                this.print('\n🚀 MiniOS v3.0 Ultimate', 'highlight');
+                this.print('\n🚀 MiniOS v4.3 Ultimate', 'highlight');
                 this.print('An advanced multi-language educational operating system', 'info');
                 this.print('\n📦 Components:', 'highlight');
                 this.print('  • Bootloader (Assembly/NASM)', 'success');
@@ -1517,6 +1521,22 @@
 
             // ========== UTILITY METHODS ==========
 
+            resolvePath(path) {
+                if (!path || path === '.') return this.currentDir === '/' ? '/' : this.currentDir.replace(/\/+$/, '');
+                const home = (this.users[this.currentUser] && this.users[this.currentUser].home) || '/';
+                let raw = path;
+                if (raw === '~') raw = home;
+                else if (raw.startsWith('~/')) raw = home.replace(/\/+$/, '') + '/' + raw.slice(2);
+                else if (!raw.startsWith('/')) raw = this.currentDir.replace(/\/+$/, '') + '/' + raw;
+                const out = [];
+                for (const part of raw.split('/')) {
+                    if (!part || part === '.') continue;
+                    if (part === '..') out.pop();
+                    else out.push(part);
+                }
+                return '/' + out.join('/');
+            }
+
             getDirectory(path) {
                 if (path === '/') return this.fileSystem['/'];
                 
@@ -1532,7 +1552,7 @@
             }
 
             openEditor(filename) {
-                const file = this.getDirectory(this.currentDir + filename);
+                const file = this.getDirectory(this.resolvePath(filename));
                 const content = file && file.content ? file.content : '';
                 
                 document.getElementById('editor-filename').value = filename;
@@ -1541,7 +1561,11 @@
             }
 
             saveFile() {
-                const filename = document.getElementById('editor-filename').value;
+                const filename = document.getElementById('editor-filename').value.trim();
+                if (!filename) {
+                    this.showNotification('Error', 'Filename cannot be empty');
+                    return;
+                }
                 const content = document.getElementById('editor-content').value;
                 
                 const dir = this.getDirectory(this.currentDir);
@@ -1577,7 +1601,7 @@
             print(text, className = '') {
                 const line = document.createElement('div');
                 line.className = 'output-line ' + className;
-                line.innerHTML = text;
+                line.textContent = text;
                 this.output.appendChild(line);
             }
 
@@ -1621,7 +1645,11 @@
             showNotification(title, message) {
                 const notif = document.createElement('div');
                 notif.className = 'notification';
-                notif.innerHTML = `<strong>${title}</strong><br>${message}`;
+                const strong = document.createElement('strong');
+                strong.textContent = title;
+                notif.appendChild(strong);
+                notif.appendChild(document.createElement('br'));
+                notif.appendChild(document.createTextNode(message));
                 document.body.appendChild(notif);
                 
                 setTimeout(() => {
