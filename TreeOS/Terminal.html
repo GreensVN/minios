@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>MiniOS v4.3 Ultimate Terminal</title>
+    <title>MiniOS v4.4 Ultimate Terminal</title>
     <style>
         * {
             margin: 0;
@@ -386,7 +386,7 @@
         <div class="header">
             <h1>
                 <span class="logo">⚡</span>
-                MiniOS v4.3 Ultimate Terminal
+                MiniOS v4.4 Ultimate Terminal
             </h1>
             <div class="system-stats">
                 <div class="stat">
@@ -415,7 +415,7 @@
             <div id="output"></div>
             <div class="autocomplete" id="autocomplete"></div>
             <div class="input-line">
-                <span class="prompt">MiniOS:/$</span>
+                <span class="prompt" id="prompt-label">root@MiniOS:/$</span>
                 <input type="text" id="command-input" autofocus autocomplete="off">
                 <span class="cursor"></span>
             </div>
@@ -442,6 +442,7 @@
             constructor() {
                 this.output = document.getElementById('output');
                 this.input = document.getElementById('command-input');
+                this.promptEl = document.getElementById('prompt-label');
                 this.terminal = document.getElementById('terminal');
                 this.autocomplete = document.getElementById('autocomplete');
                 this.history = [];
@@ -537,7 +538,7 @@
                             'proc': { type: 'dir', permissions: 'dr-xr-xr-x', owner: 'root', group: 'root', modified: new Date(), children: {
                                 'cpuinfo': { type: 'file', size: 512, permissions: '-r--r--r--', owner: 'root', group: 'root', modified: new Date(), content: 'processor: 0\nmodel name: MiniOS Virtual CPU\n' }
                             } },
-                            'README.md': { type: 'file', size: 512, permissions: '-rw-r--r--', owner: 'root', group: 'root', modified: new Date(), content: '# MiniOS v4.3\n\nWelcome to MiniOS Ultimate!\n\nAn advanced educational operating system with full features.\n\n## Features\n- Memory Management\n- Process Scheduling\n- Filesystem (VFS)\n- Network Stack\n- User Management\n- And much more!\n\nType "help" for available commands.\n' }
+                            'README.md': { type: 'file', size: 512, permissions: '-rw-r--r--', owner: 'root', group: 'root', modified: new Date(), content: '# MiniOS v4.4\n\nWelcome to MiniOS Ultimate!\n\nAn advanced educational operating system with full features.\n\n## Features\n- Memory Management\n- Process Scheduling\n- Filesystem (VFS)\n- Network Stack\n- User Management\n- And much more!\n\nType "help" for available commands.\n' }
                         }
                     }
                 };
@@ -689,7 +690,7 @@
 ║     ██║ ╚═╝ ██║██║██║ ╚████║██║    ╚██████╔╝███████║                     ║
 ║     ╚═╝     ╚═╝╚═╝╚═╝  ╚═══╝╚═╝     ╚═════╝ ╚══════╝                     ║
 ║                                                                            ║
-║                    Ultimate Web Terminal v4.3                              ║
+║                    Ultimate Web Terminal v4.4                              ║
 ║                                                                            ║
 ╚════════════════════════════════════════════════════════════════════════════╝
                 `;
@@ -707,14 +708,12 @@
                 this.historyIndex = -1;
                 this.print(`${this.currentUser}@MiniOS:${this.currentDir}$ ${cmd}`, 'output-line');
 
-                // Check aliases
-                for (const [alias, realCmd] of Object.entries(this.aliases)) {
-                    if (cmd.startsWith(alias)) {
-                        cmd = cmd.replace(alias, realCmd);
-                    }
+                let tokens = cmd.trim().split(/\s+/);
+                if (Object.prototype.hasOwnProperty.call(this.aliases, tokens[0])) {
+                    tokens = [...this.aliases[tokens[0]].trim().split(/\s+/), ...tokens.slice(1)];
                 }
 
-                const [command, ...args] = cmd.trim().split(' ');
+                const [command, ...args] = tokens;
                 const method = 'cmd' + command.charAt(0).toUpperCase() + command.slice(1);
                 
                 if (typeof this[method] === 'function') {
@@ -868,11 +867,11 @@
                 const art = `
     ╔═══════════╗
     ║  MiniOS   ║     ${this.currentUser}@minios
-    ║   v4.3    ║     ──────────────────
-    ║  Ultimate ║     OS: MiniOS v4.3 Ultimate
-    ╚═══════════╝     Kernel: 4.3.0-ultimate
+    ║   v4.4    ║     ──────────────────
+    ║  Ultimate ║     OS: MiniOS v4.4 Ultimate
+    ╚═══════════╝     Kernel: 4.4.0-ultimate
                       Uptime: ${this.getUptime()}
-                      Shell: WebTerminal 4.3
+                      Shell: WebTerminal 4.4
                       Resolution: ${window.innerWidth}x${window.innerHeight}
                       Terminal: HTML5/JavaScript
                       CPU: JavaScript Engine (V8)
@@ -939,9 +938,9 @@
                 this.print('╚════════════════════════════════════════════════════════════╝', 'info');
                 
                 const info = [
-                    ['OS Name', 'MiniOS v4.3 Ultimate'],
+                    ['OS Name', 'MiniOS v4.4 Ultimate'],
                     ['Architecture', 'x86_64 (64-bit)'],
-                    ['Kernel', '4.3.0-ultimate'],
+                    ['Kernel', '4.4.0-ultimate'],
                     ['Build Date', new Date().toISOString().split('T')[0]],
                     ['Uptime', this.getUptime()],
                     ['Hostname', 'minios'],
@@ -951,7 +950,7 @@
                     ['Memory Usage', this.systemStats.mem + '%'],
                     ['Disk Usage', this.systemStats.disk + '%'],
                     ['Network Status', this.systemStats.net + '%'],
-                    ['Shell', 'WebTerminal 4.3'],
+                    ['Shell', 'WebTerminal 4.4'],
                     ['Theme', this.theme]
                 ];
                 
@@ -966,6 +965,21 @@
                 this.print(this.currentDir);
             }
 
+            updatePrompt() {
+                if (this.promptEl) {
+                    this.promptEl.textContent = `${this.currentUser}@MiniOS:${this.currentDir}$`;
+                }
+            }
+
+            resolveParent(path) {
+                const full = this.resolvePath(path);
+                if (full === '/') return { parent: null, name: '', full };
+                const idx = full.lastIndexOf('/');
+                const parentPath = idx === 0 ? '/' : full.slice(0, idx);
+                const name = full.slice(idx + 1);
+                return { parent: this.getDirectory(parentPath), name, full };
+            }
+
             cmdCd(args) {
                 const prev = this.currentDir;
                 if (args[0] === '-') {
@@ -975,6 +989,7 @@
                     }
                     this.currentDir = this.oldDir;
                     this.oldDir = prev;
+                    this.updatePrompt();
                     this.print(this.currentDir, 'info');
                     return;
                 }
@@ -985,7 +1000,8 @@
                     return;
                 }
                 this.oldDir = prev;
-                this.currentDir = target === '/' ? '/' : target + '/';
+                this.currentDir = target;
+                this.updatePrompt();
             }
 
             cmdCat(args) {
@@ -1010,23 +1026,24 @@
                     this.print('mkdir: missing operand', 'error');
                     return;
                 }
-                
-                const name = args[0];
-                const dir = this.getDirectory(this.currentDir);
-                
-                if (dir && dir.children && !dir.children[name]) {
-                    dir.children[name] = {
-                        type: 'dir',
-                        permissions: 'drwxr-xr-x',
-                        owner: this.currentUser,
-                        group: this.currentUser,
-                        modified: new Date(),
-                        children: {}
-                    };
-                    this.print(`✓ Directory '${name}' created`, 'success');
-                } else {
-                    this.print(`mkdir: cannot create directory '${name}': File exists`, 'error');
+                const { parent, name } = this.resolveParent(args[0]);
+                if (!parent || parent.type !== 'dir' || !name) {
+                    this.print(`mkdir: cannot create directory '${args[0]}': Invalid path`, 'error');
+                    return;
                 }
+                if (parent.children[name]) {
+                    this.print(`mkdir: cannot create directory '${args[0]}': File exists`, 'error');
+                    return;
+                }
+                parent.children[name] = {
+                    type: 'dir',
+                    permissions: 'drwxr-xr-x',
+                    owner: this.currentUser,
+                    group: this.currentUser,
+                    modified: new Date(),
+                    children: {}
+                };
+                this.print(`✓ Directory '${args[0]}' created`, 'success');
             }
 
             cmdTouch(args) {
@@ -1034,62 +1051,171 @@
                     this.print('touch: missing operand', 'error');
                     return;
                 }
-                
-                const name = args[0];
-                const dir = this.getDirectory(this.currentDir);
-                
-                if (dir && dir.children) {
-                    if (dir.children[name]) {
-                        dir.children[name].modified = new Date();
-                        this.print(`✓ Updated timestamp for '${name}'`, 'success');
-                    } else {
-                        dir.children[name] = {
-                            type: 'file',
-                            size: 0,
-                            permissions: '-rw-r--r--',
-                            owner: this.currentUser,
-                            group: this.currentUser,
-                            modified: new Date(),
-                            content: ''
-                        };
-                        this.print(`✓ File '${name}' created`, 'success');
-                    }
+                const { parent, name } = this.resolveParent(args[0]);
+                if (!parent || parent.type !== 'dir' || !name) {
+                    this.print(`touch: cannot touch '${args[0]}': No such parent directory`, 'error');
+                    return;
+                }
+                if (parent.children[name]) {
+                    parent.children[name].modified = new Date();
+                    this.print(`✓ Updated timestamp for '${args[0]}'`, 'success');
                 } else {
-                    this.print('touch: cannot create file', 'error');
+                    parent.children[name] = {
+                        type: 'file',
+                        size: 0,
+                        permissions: '-rw-r--r--',
+                        owner: this.currentUser,
+                        group: this.currentUser,
+                        modified: new Date(),
+                        content: ''
+                    };
+                    this.print(`✓ File '${args[0]}' created`, 'success');
                 }
             }
 
             cmdRm(args) {
-                if (!args[0]) {
-                    this.print('rm: missing operand', 'error');
-                    return;
-                }
-                
                 const recursive = args.includes('-r') || args.includes('-rf') || args.includes('--recursive');
                 const force = args.includes('-f') || args.includes('-rf') || args.includes('--force');
-                const name = args.find(a => !a.startsWith('-'));
-                if (!name) {
+                const targetArg = args.find(a => !a.startsWith('-'));
+                if (!targetArg) {
                     this.print('rm: missing operand', 'error');
                     return;
                 }
-                
-                const dir = this.getDirectory(this.currentDir);
-                
-                if (dir && dir.children && dir.children[name]) {
-                    const item = dir.children[name];
-                    
+                const { parent, name, full } = this.resolveParent(targetArg);
+                if (full === '/') {
+                    this.print("rm: cannot remove root directory '/'", 'error');
+                    return;
+                }
+                if (parent && parent.children && parent.children[name]) {
+                    const item = parent.children[name];
                     if (item.type === 'dir' && !recursive) {
-                        this.print(`rm: cannot remove '${name}': Is a directory`, 'error');
+                        this.print(`rm: cannot remove '${targetArg}': Is a directory`, 'error');
                         return;
                     }
-                    
-                    delete dir.children[name];
-                    this.print(`✓ Removed '${name}'`, 'success');
-                } else {
-                    if (!force) {
-                        this.print(`rm: cannot remove '${name}': No such file or directory`, 'error');
-                    }
+                    delete parent.children[name];
+                    this.print(`✓ Removed '${targetArg}'`, 'success');
+                } else if (!force) {
+                    this.print(`rm: cannot remove '${targetArg}': No such file or directory`, 'error');
                 }
+            }
+
+            cmdCp(args) {
+                if (args.length < 2) { this.print('cp: usage: cp <src> <dst>', 'error'); return; }
+                const src = this.getDirectory(this.resolvePath(args[0]));
+                if (!src || src.type !== 'file') { this.print(`cp: '${args[0]}': No such file`, 'error'); return; }
+                const { parent, name } = this.resolveParent(args[1]);
+                if (!parent || parent.type !== 'dir' || !name) { this.print(`cp: invalid destination '${args[1]}'`, 'error'); return; }
+                parent.children[name] = { ...src, modified: new Date() };
+                this.print(`✓ Copied '${args[0]}' -> '${args[1]}'`, 'success');
+            }
+
+            cmdMv(args) {
+                if (args.length < 2) { this.print('mv: usage: mv <src> <dst>', 'error'); return; }
+                const srcInfo = this.resolveParent(args[0]);
+                if (!srcInfo.parent || !srcInfo.parent.children[srcInfo.name]) {
+                    this.print(`mv: '${args[0]}': No such file or directory`, 'error'); return;
+                }
+                const dstInfo = this.resolveParent(args[1]);
+                if (!dstInfo.parent || dstInfo.parent.type !== 'dir' || !dstInfo.name) {
+                    this.print(`mv: invalid destination '${args[1]}'`, 'error'); return;
+                }
+                dstInfo.parent.children[dstInfo.name] = srcInfo.parent.children[srcInfo.name];
+                delete srcInfo.parent.children[srcInfo.name];
+                this.print(`✓ Moved '${args[0]}' -> '${args[1]}'`, 'success');
+            }
+
+            cmdHead(args) {
+                const fileArg = args.find(a => !a.startsWith('-'));
+                if (!fileArg) { this.print('head: usage: head [-n N] <file>', 'error'); return; }
+                const nIdx = args.indexOf('-n');
+                const n = nIdx >= 0 ? Math.max(1, parseInt(args[nIdx + 1], 10) || 10) : 10;
+                const file = this.getDirectory(this.resolvePath(fileArg));
+                if (!file || file.type !== 'file') { this.print(`head: '${fileArg}': No such file`, 'error'); return; }
+                (file.content || '').split('\n').slice(0, n).forEach(l => this.print(l));
+            }
+
+            cmdTail(args) {
+                const fileArg = args.find(a => !a.startsWith('-'));
+                if (!fileArg) { this.print('tail: usage: tail [-n N] <file>', 'error'); return; }
+                const nIdx = args.indexOf('-n');
+                const n = nIdx >= 0 ? Math.max(1, parseInt(args[nIdx + 1], 10) || 10) : 10;
+                const file = this.getDirectory(this.resolvePath(fileArg));
+                if (!file || file.type !== 'file') { this.print(`tail: '${fileArg}': No such file`, 'error'); return; }
+                const lines = (file.content || '').split('\n');
+                lines.slice(-n).forEach(l => this.print(l));
+            }
+
+            cmdWc(args) {
+                if (!args[0]) { this.print('wc: usage: wc <file>', 'error'); return; }
+                const file = this.getDirectory(this.resolvePath(args[0]));
+                if (!file || file.type !== 'file') { this.print(`wc: '${args[0]}': No such file`, 'error'); return; }
+                const text = file.content || '';
+                const lines = text ? text.split('\n').length - (text.endsWith('\n') ? 1 : 0) : 0;
+                const words = text.trim() ? text.trim().split(/\s+/).length : 0;
+                this.print(`${lines.toString().padStart(6)} ${words.toString().padStart(6)} ${text.length.toString().padStart(6)} ${args[0]}`, 'success');
+            }
+
+            cmdKill(args) {
+                const pid = parseInt(args[0], 10);
+                if (Number.isNaN(pid)) { this.print('kill: usage: kill <pid>', 'error'); return; }
+                if (pid <= 1) { this.print(`kill: cannot terminate protected pid ${pid}`, 'error'); return; }
+                const idx = this.processes.findIndex(p => p.pid === pid);
+                if (idx < 0) { this.print(`kill: (${pid}) - No such process`, 'error'); return; }
+                const [proc] = this.processes.splice(idx, 1);
+                this.print(`✓ Terminated process ${proc.name} (pid ${pid})`, 'success');
+            }
+
+            cmdCalc(args) {
+                const expr = args.join(' ').trim();
+                if (!expr) { this.print('calc: usage: calc <expression>', 'error'); return; }
+                let pos = 0;
+                const skip = () => { while (pos < expr.length && /\s/.test(expr[pos])) pos++; };
+                const parseExpr = () => {
+                    let left = parseTerm();
+                    for (;;) {
+                        skip();
+                        const ch = expr[pos];
+                        if (ch !== '+' && ch !== '-') break;
+                        pos++;
+                        const right = parseTerm();
+                        left = ch === '+' ? left + right : left - right;
+                    }
+                    return left;
+                };
+                const parseTerm = () => {
+                    let left = parseFactor();
+                    for (;;) {
+                        skip();
+                        const ch = expr[pos];
+                        if (ch !== '*' && ch !== '/' && ch !== '%') break;
+                        pos++;
+                        const right = parseFactor();
+                        if ((ch === '/' || ch === '%') && right === 0) throw new Error('division by zero');
+                        left = ch === '*' ? left * right : (ch === '/' ? left / right : left % right);
+                    }
+                    return left;
+                };
+                const parseFactor = () => {
+                    skip();
+                    if (expr[pos] === '+') { pos++; return parseFactor(); }
+                    if (expr[pos] === '-') { pos++; return -parseFactor(); }
+                    if (expr[pos] === '(') {
+                        pos++;
+                        const v = parseExpr();
+                        skip();
+                        if (expr[pos] !== ')') throw new Error("missing ')'");
+                        pos++;
+                        return v;
+                    }
+                    const m = expr.slice(pos).match(/^(0x[0-9a-fA-F]+|\d+(?:\.\d+)?)/);
+                    if (!m) throw new Error('unexpected token');
+                    pos += m[0].length;
+                    return m[0].startsWith('0x') ? parseInt(m[0], 16) : Number(m[0]);
+                };
+                const val = parseExpr();
+                skip();
+                if (pos < expr.length) throw new Error('trailing characters');
+                this.print(`= ${val}`, 'success');
             }
 
             cmdDate(args) {
@@ -1114,9 +1240,9 @@
                 const showAll = args.includes('-a') || args.includes('--all');
                 
                 if (showAll) {
-                    this.print('MiniOS minios 4.3.0-ultimate x86_64 GNU/Linux');
+                    this.print('MiniOS minios 4.4.0-ultimate x86_64 GNU/Linux');
                 } else if (args.includes('-r')) {
-                    this.print('4.3.0-ultimate');
+                    this.print('4.4.0-ultimate');
                 } else if (args.includes('-m')) {
                     this.print('x86_64');
                 } else {
@@ -1346,15 +1472,14 @@
 
             findFiles(node, path, pattern) {
                 if (!node || !node.children) return;
-                
+                const base = path === '/' ? '' : path.replace(/\/+$/, '');
                 for (const [name, child] of Object.entries(node.children)) {
-                    const fullPath = path + name;
+                    const fullPath = `${base}/${name}`;
                     if (pattern === '*' || name.includes(pattern)) {
                         this.print(fullPath, child.type === 'dir' ? 'info' : 'success');
                     }
-                    
                     if (child.type === 'dir') {
-                        this.findFiles(child, fullPath + '/', pattern);
+                        this.findFiles(child, fullPath, pattern);
                     }
                 }
             }
@@ -1401,9 +1526,9 @@
                 this.print('\n╔════════════════════════════════════════════════════════════╗', 'info');
                 this.print('║              MiniOS Version Information                    ║', 'info');
                 this.print('╚════════════════════════════════════════════════════════════╝', 'info');
-                this.print('\nMiniOS Ultimate Terminal v4.3', 'success');
+                this.print('\nMiniOS Ultimate Terminal v4.4', 'success');
                 this.print('Build: 2024-11-01 (Ultimate Edition)', 'info');
-                this.print('Kernel: 4.3.0-ultimate x86_64', 'info');
+                this.print('Kernel: 4.4.0-ultimate x86_64', 'info');
                 this.print('Browser: ' + navigator.userAgent.split(' ').slice(-1)[0], 'info');
                 this.print('JavaScript Engine: V8', 'info');
                 this.print('\n© 2024 MiniOS Project. All rights reserved.', 'warning');
@@ -1415,7 +1540,7 @@
                 this.print('\n╔════════════════════════════════════════════════════════════╗', 'info');
                 this.print('║              About MiniOS                                  ║', 'info');
                 this.print('╚════════════════════════════════════════════════════════════╝', 'info');
-                this.print('\n🚀 MiniOS v4.3 Ultimate', 'highlight');
+                this.print('\n🚀 MiniOS v4.4 Ultimate', 'highlight');
                 this.print('An advanced multi-language educational operating system', 'info');
                 this.print('\n📦 Components:', 'highlight');
                 this.print('  • Bootloader (Assembly/NASM)', 'success');
@@ -1568,27 +1693,28 @@
                 }
                 const content = document.getElementById('editor-content').value;
                 
-                const dir = this.getDirectory(this.currentDir);
-                if (dir && dir.children) {
-                    if (!dir.children[filename]) {
-                        dir.children[filename] = {
-                            type: 'file',
-                            size: content.length,
-                            permissions: '-rw-r--r--',
-                            owner: this.currentUser,
-                            group: this.currentUser,
-                            modified: new Date(),
-                            content: content
-                        };
-                    } else {
-                        dir.children[filename].content = content;
-                        dir.children[filename].size = content.length;
-                        dir.children[filename].modified = new Date();
-                    }
-                    
-                    this.showNotification('File Saved', `${filename} saved successfully`);
-                    this.print(`✓ File '${filename}' saved (${content.length} bytes)`, 'success');
+                const { parent, name } = this.resolveParent(filename);
+                if (!parent || parent.type !== 'dir' || !name) {
+                    this.showNotification('Error', 'Invalid file path');
+                    return;
                 }
+                if (!parent.children[name]) {
+                    parent.children[name] = {
+                        type: 'file',
+                        size: content.length,
+                        permissions: '-rw-r--r--',
+                        owner: this.currentUser,
+                        group: this.currentUser,
+                        modified: new Date(),
+                        content: content
+                    };
+                } else {
+                    parent.children[name].content = content;
+                    parent.children[name].size = content.length;
+                    parent.children[name].modified = new Date();
+                }
+                this.showNotification('File Saved', `${filename} saved successfully`);
+                this.print(`✓ File '${filename}' saved (${content.length} bytes)`, 'success');
                 
                 this.closeEditor();
             }
