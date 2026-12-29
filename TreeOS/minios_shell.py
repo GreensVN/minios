@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MiniOS Enhanced System Monitor and Shell v2.0
+MiniOS Enhanced System Monitor and Shell v4.4
 Công cụ giám sát và quản lý hệ thống nâng cao cho MiniOS
 """
 
@@ -142,7 +142,7 @@ class SystemMonitor:
         # Header
         print(Colors.CYAN + Colors.BOLD)
         print("╔" + "═" * 78 + "╗")
-        print("║" + " " * 25 + "MiniOS System Monitor v2.0" + " " * 27 + "║")
+        print("║" + " " * 25 + "MiniOS System Monitor v4.4" + " " * 27 + "║")
         print("╚" + "═" * 78 + "╝")
         print(Colors.RESET)
         
@@ -284,6 +284,11 @@ class FilesystemManager:
                 'var': {'type': 'dir', 'children': {}},
                 'tmp': {'type': 'dir', 'children': {}},
                 'dev': {'type': 'dir', 'children': {}},
+                'README.md': {
+                    'type': 'file',
+                    'size': 96,
+                    'content': '# MiniOS v4.4 Shell\nWelcome to TreeOS / MiniOS v4.4!\nType help or tutorial to get started.\n'
+                },
             }
         }
         self.current_path = '/'
@@ -368,20 +373,45 @@ class FilesystemManager:
         
         return entries
     
-    def mkdir(self, name, path=None):
-        """Create directory"""
-        node = self.get_node(self.resolve(path))
-        if node and node['type'] == 'dir' and name and '/' not in name and name not in node['children']:
-            node['children'][name] = {'type': 'dir', 'children': {}}
+    def mkdir(self, name, path=None, parents=False):
+        """Create directory (supports relative/absolute paths and parents=True)"""
+        if not name:
+            return False
+        raw = name if path is None else f"{path.rstrip('/')}/{name}"
+        target = self.resolve(raw)
+        if target == '/':
+            return False
+        if parents:
+            cur = self.root
+            for part in target.strip('/').split('/'):
+                if part not in cur['children']:
+                    cur['children'][part] = {'type': 'dir', 'children': {}}
+                elif cur['children'][part]['type'] != 'dir':
+                    return False
+                cur = cur['children'][part]
+            return True
+        parent_path, _, leaf = target.rpartition('/')
+        parent = self.get_node(parent_path or '/')
+        if parent and parent['type'] == 'dir' and leaf and leaf not in parent['children']:
+            parent['children'][leaf] = {'type': 'dir', 'children': {}}
             return True
         return False
     
     def touch(self, name, path=None):
-        """Create file"""
-        node = self.get_node(self.resolve(path))
-        if node and node['type'] == 'dir' and name and '/' not in name:
-            if name not in node['children']:
-                node['children'][name] = {'type': 'file', 'size': 0, 'content': ''}
+        """Create file (supports relative/absolute paths)"""
+        if not name:
+            return False
+        raw = name if path is None else f"{path.rstrip('/')}/{name}"
+        target = self.resolve(raw)
+        if target == '/':
+            return False
+        parent_path, _, leaf = target.rpartition('/')
+        parent = self.get_node(parent_path or '/')
+        if parent and parent['type'] == 'dir' and leaf:
+            if leaf not in parent['children']:
+                parent['children'][leaf] = {'type': 'file', 'size': 0, 'content': ''}
+            elif parent['children'][leaf]['type'] != 'file':
+                return False
             return True
         return False
 
@@ -420,7 +450,44 @@ class FilesystemManager:
         if node['type'] == 'dir' and node['children'] and not recursive:
             return False, f"directory not empty (use rm -r {path})"
         del parent['children'][name]
+        if self.current_path == target or self.current_path.startswith(target + '/'):
+            self.current_path = parent_path or '/'
         return True, None
+
+    def copy(self, src_path, dst_path):
+        """Copy file or directory"""
+        import copy as _copy
+        src_full = self.resolve(src_path)
+        src_node = self.get_node(src_full)
+        if not src_node:
+            return False, f"no such file or directory: {src_path}"
+        dst_full = self.resolve(dst_path)
+        dst_node = self.get_node(dst_full)
+        if dst_node and dst_node['type'] == 'dir':
+            leaf = src_full.rsplit('/', 1)[-1]
+            if not leaf:
+                return False, "cannot copy root directory"
+            dst_node['children'][leaf] = _copy.deepcopy(src_node)
+            return True, None
+        parent_path, _, leaf = dst_full.rpartition('/')
+        parent = self.get_node(parent_path or '/')
+        if not parent or parent['type'] != 'dir' or not leaf:
+            return False, f"cannot copy to: {dst_path}"
+        parent['children'][leaf] = _copy.deepcopy(src_node)
+        return True, None
+
+    def move(self, src_path, dst_path):
+        """Move or rename file/directory"""
+        src_full = self.resolve(src_path)
+        if src_full == '/':
+            return False, "cannot move root '/'"
+        dst_full = self.resolve(dst_path)
+        if dst_full == src_full or dst_full.startswith(src_full + '/'):
+            return False, f"cannot move '{src_path}' into itself"
+        ok, err = self.copy(src_path, dst_path)
+        if not ok:
+            return False, err
+        return self.rm(src_path, recursive=True)
 
     def find(self, pattern, start_path=None):
         """Find files/dirs matching substring pattern"""
@@ -458,7 +525,7 @@ class MiniOSShell:
             'USER': 'root',
             'HOME': '/home',
             'SHELL': '/bin/minios_shell',
-            'OS': 'MiniOS v4.3.0',
+            'OS': 'MiniOS v4.4.0',
             'PATH': '/bin:/usr/bin',
         }
         
@@ -483,7 +550,7 @@ class MiniOSShell:
 ║     ██║ ╚═╝ ██║██║██║ ╚████║██║    ╚██████╔╝███████║                     ║
 ║     ╚═╝     ╚═╝╚═╝╚═╝  ╚═══╝╚═╝     ╚═════╝ ╚══════╝                     ║
 ║                                                                            ║
-║                  Enhanced Shell v4.3 - All Systems Online                 ║
+║                  Enhanced Shell v4.4 - All Systems Online                 ║
 ║                                                                            ║
 ╚════════════════════════════════════════════════════════════════════════════╝
 {Colors.RESET}
@@ -584,11 +651,11 @@ Type {Colors.YELLOW}'help'{Colors.RESET} for available commands or {Colors.YELLO
         disk = self.monitor.get_disk_info()
         
         print(f"\n{Colors.CYAN}{Colors.BOLD}╔═══════════════════════════════════════════════════════════╗")
-        print("║           MiniOS System Information v4.3                  ║")
+        print("║           MiniOS System Information v4.4                  ║")
         print(f"╚═══════════════════════════════════════════════════════════╝{Colors.RESET}")
-        print(f"\n{Colors.BOLD}OS:{Colors.RESET}           MiniOS v4.3.0 Enhanced")
+        print(f"\n{Colors.BOLD}OS:{Colors.RESET}           MiniOS v4.4.0 Enhanced")
         print(f"{Colors.BOLD}Architecture:{Colors.RESET} x86 (32-bit)")
-        print(f"{Colors.BOLD}Kernel:{Colors.RESET}       4.3.0-enhanced")
+        print(f"{Colors.BOLD}Kernel:{Colors.RESET}       4.4.0-enhanced")
         print(f"{Colors.BOLD}Build Date:{Colors.RESET}   {datetime.now().strftime('%Y-%m-%d')}")
         print(f"{Colors.BOLD}Uptime:{Colors.RESET}       {self.monitor.get_uptime()}")
         print(f"{Colors.BOLD}Processes:{Colors.RESET}    {self.process_manager.get_process_count()}")
@@ -616,7 +683,7 @@ Type {Colors.YELLOW}'help'{Colors.RESET} for available commands or {Colors.YELLO
     
     def cmd_about(self, args):
         """About"""
-        print(f"\n{Colors.CYAN}{Colors.BOLD}MiniOS Shell v4.3{Colors.RESET} - host-side simulator of the MiniOS command shell.")
+        print(f"\n{Colors.CYAN}{Colors.BOLD}MiniOS Shell v4.4{Colors.RESET} - host-side simulator of the MiniOS command shell.")
         print("The real kernel lives in Kernel.c; build it with 'make' and run 'make run'.\n")
     
     def cmd_date(self, args):
@@ -625,7 +692,7 @@ Type {Colors.YELLOW}'help'{Colors.RESET} for available commands or {Colors.YELLO
     
     def cmd_uname(self, args):
         """uname"""
-        print("MiniOS 4.3.0 i686 MiniOS-Shell" if args and args[0] == '-a' else "MiniOS")
+        print("MiniOS 4.4.0 i686 MiniOS-Shell" if args and args[0] == '-a' else "MiniOS")
     
     def cmd_kill(self, args):
         """Kill process"""
@@ -696,14 +763,24 @@ Type {Colors.YELLOW}'help'{Colors.RESET} for available commands or {Colors.YELLO
             print(f"{Colors.RED}cd: no such directory: {target}{Colors.RESET}")
     
     def cmd_mkdir(self, args):
-        """Create directory"""
-        if not args or not self.fs_manager.mkdir(args[0]):
-            print(f"{Colors.RED}mkdir: cannot create directory{Colors.RESET}")
+        """Create directory (supports -p)"""
+        parents = '-p' in args
+        targets = [a for a in args if a != '-p']
+        if not targets:
+            print(f"{Colors.RED}Usage: mkdir [-p] <dir>{Colors.RESET}")
+            return
+        for t in targets:
+            if not self.fs_manager.mkdir(t, parents=parents):
+                print(f"{Colors.RED}mkdir: cannot create directory '{t}'{Colors.RESET}")
     
     def cmd_touch(self, args):
         """Create file"""
-        if not args or not self.fs_manager.touch(args[0]):
-            print(f"{Colors.RED}touch: cannot create file{Colors.RESET}")
+        if not args:
+            print(f"{Colors.RED}Usage: touch <file>{Colors.RESET}")
+            return
+        for t in args:
+            if not self.fs_manager.touch(t):
+                print(f"{Colors.RED}touch: cannot create file '{t}'{Colors.RESET}")
     
     def cmd_tutorial(self, args):
         """Quick-start tutorial"""
@@ -753,6 +830,98 @@ Type {Colors.YELLOW}'help'{Colors.RESET} for available commands or {Colors.YELLO
             if not ok:
                 print(f"{Colors.RED}rm: {err}{Colors.RESET}")
 
+    def cmd_cp(self, args):
+        """Copy file or directory"""
+        if len(args) < 2:
+            print(f"{Colors.RED}Usage: cp <src> <dst>{Colors.RESET}")
+            return
+        ok, err = self.fs_manager.copy(args[0], args[1])
+        if not ok:
+            print(f"{Colors.RED}cp: {err}{Colors.RESET}")
+
+    def cmd_mv(self, args):
+        """Move or rename file/directory"""
+        if len(args) < 2:
+            print(f"{Colors.RED}Usage: mv <src> <dst>{Colors.RESET}")
+            return
+        ok, err = self.fs_manager.move(args[0], args[1])
+        if not ok:
+            print(f"{Colors.RED}mv: {err}{Colors.RESET}")
+
+    def cmd_grep(self, args):
+        """Search lines matching pattern in a file"""
+        if len(args) < 2:
+            print(f"{Colors.RED}Usage: grep <pattern> <file>{Colors.RESET}")
+            return
+        pattern, path = args[0], args[1]
+        content = self.fs_manager.read_file(path)
+        if content is None:
+            print(f"{Colors.RED}grep: no such file: {path}{Colors.RESET}")
+            return
+        for idx, line in enumerate(content.splitlines(), 1):
+            if pattern.lower() in line.lower():
+                print(f"{Colors.CYAN}{idx}:{Colors.RESET} {line}")
+
+    def cmd_head(self, args):
+        """Show first N lines of a file"""
+        n, target = 10, None
+        i = 0
+        while i < len(args):
+            if args[i] == '-n' and i + 1 < len(args):
+                n = max(0, int(args[i + 1]))
+                i += 2
+            else:
+                target = args[i]
+                i += 1
+        if not target:
+            print(f"{Colors.RED}Usage: head [-n N] <file>{Colors.RESET}")
+            return
+        content = self.fs_manager.read_file(target)
+        if content is None:
+            print(f"{Colors.RED}head: no such file: {target}{Colors.RESET}")
+            return
+        for line in content.splitlines()[:n]:
+            print(line)
+
+    def cmd_tail(self, args):
+        """Show last N lines of a file"""
+        n, target = 10, None
+        i = 0
+        while i < len(args):
+            if args[i] == '-n' and i + 1 < len(args):
+                n = max(0, int(args[i + 1]))
+                i += 2
+            else:
+                target = args[i]
+                i += 1
+        if not target:
+            print(f"{Colors.RED}Usage: tail [-n N] <file>{Colors.RESET}")
+            return
+        content = self.fs_manager.read_file(target)
+        if content is None:
+            print(f"{Colors.RED}tail: no such file: {target}{Colors.RESET}")
+            return
+        for line in (content.splitlines()[-n:] if n > 0 else []):
+            print(line)
+
+    def cmd_wc(self, args):
+        """Count lines, words, and bytes in a file"""
+        if not args:
+            print(f"{Colors.RED}Usage: wc <file>{Colors.RESET}")
+            return
+        content = self.fs_manager.read_file(args[0])
+        if content is None:
+            print(f"{Colors.RED}wc: no such file: {args[0]}{Colors.RESET}")
+            return
+        lines = len(content.splitlines())
+        words = len(content.split())
+        nbytes = len(content.encode('utf-8'))
+        print(f"  {lines:5d} {words:6d} {nbytes:7d} {args[0]}")
+
+    def cmd_sysinfo(self, args):
+        """Alias for info"""
+        self.cmd_info(args)
+
     def cmd_find(self, args):
         """Search files and directories"""
         if not args:
@@ -784,7 +953,11 @@ Type {Colors.YELLOW}'help'{Colors.RESET} for available commands or {Colors.YELLO
             if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
                 return node.value
             if isinstance(node, ast.BinOp) and type(node.op) in ops:
-                return ops[type(node.op)](eval_node(node.left), eval_node(node.right))
+                left_val = eval_node(node.left)
+                right_val = eval_node(node.right)
+                if isinstance(node.op, ast.Pow) and (abs(right_val) > 1000 or (abs(left_val) > 1e6 and right_val > 20)):
+                    raise ValueError("exponent too large")
+                return ops[type(node.op)](left_val, right_val)
             if isinstance(node, ast.UnaryOp) and type(node.op) in ops:
                 return ops[type(node.op)](eval_node(node.operand))
             raise ValueError("unsupported expression")
