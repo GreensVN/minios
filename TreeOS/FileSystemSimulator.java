@@ -3,6 +3,7 @@
 // Run: java FileSystemSimulator
 
 import java.util.*;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
 
@@ -19,7 +20,10 @@ class Inode {
     private int uid;
     private int gid;
     private int linkCount;
+    public static final int DIRECT_BLOCK_LIMIT = 12;
     private List<Integer> dataBlocks;
+    private int indirectBlock;
+    private List<Integer> indirectDataBlocks;
     private int parentInode;
     private String checksum;
     
@@ -36,6 +40,8 @@ class Inode {
         this.gid = 0;
         this.linkCount = 1;
         this.dataBlocks = new ArrayList<>();
+        this.indirectBlock = -1;
+        this.indirectDataBlocks = new ArrayList<>();
         this.parentInode = parentInode;
         this.checksum = "";
     }
@@ -52,7 +58,28 @@ class Inode {
     public int getUid() { return uid; }
     public int getGid() { return gid; }
     public int getLinkCount() { return linkCount; }
-    public List<Integer> getDataBlocks() { return dataBlocks; }
+    public List<Integer> getDataBlocks() {
+        if (indirectDataBlocks.isEmpty()) {
+            return dataBlocks;
+        }
+        List<Integer> all = new ArrayList<>(dataBlocks.size() + indirectDataBlocks.size());
+        all.addAll(dataBlocks);
+        all.addAll(indirectDataBlocks);
+        return all;
+    }
+    public List<Integer> getDirectBlocks() { return dataBlocks; }
+    public int getIndirectBlock() { return indirectBlock; }
+    public List<Integer> getIndirectDataBlocks() { return indirectDataBlocks; }
+    public void setBlocks(List<Integer> direct, int indirectPtr, List<Integer> indirect) {
+        this.dataBlocks = new ArrayList<>(direct);
+        this.indirectBlock = indirectPtr;
+        this.indirectDataBlocks = new ArrayList<>(indirect);
+    }
+    public void clearAllBlocks() {
+        this.dataBlocks.clear();
+        this.indirectBlock = -1;
+        this.indirectDataBlocks.clear();
+    }
     public int getParentInode() { return parentInode; }
     public String getChecksum() { return checksum; }
     
@@ -234,6 +261,7 @@ public class FileSystemSimulator {
     private Deque<Integer> freeBlockList;
     private int currentDirectory;
     private Set<Integer> openFiles;
+    private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
     
     private static final int MAX_INODES = 2048;
     private static final int MAX_BLOCKS = 16384;
@@ -358,88 +386,135 @@ public class FileSystemSimulator {
     }
     
     public boolean writeFile(int inodeNumber, byte[] data) {
-        Inode inode = inodeTable.get(inodeNumber);
-        if (inode == null || inode.isDirectory()) {
-            return false;
-        }
-        if (data == null) {
-            data = new byte[0];
-        }
-        
-        int blocksNeeded = (data.length + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        int availableBlocks = superblock.getFreeBlocks() + inode.getDataBlocks().size();
-        if (blocksNeeded > availableBlocks) {
-            System.err.println("Out of disk space!");
-            return false;
-        }
-
-        // Clear existing blocks and return them to the free list
-        for (int blockNum : inode.getDataBlocks()) {
-            dataBlocks.remove(blockNum);
-            freeBlockList.push(blockNum);
-            superblock.freeBlock();
-        }
-        inode.getDataBlocks().clear();
-        
-        for (int i = 0; i < blocksNeeded; i++) {
-            int blockNum = allocBlockNumber();
-            if (blockNum < 0) {
-                System.err.println("Out of disk space!");
+        rwLock.writeLock().lock();
+        try {
+            Inode inode = inodeTable.get(inodeNumber);
+            if (inode == null || inode.isDirectory()) {
                 return false;
             }
-            
-            DataBlock block = new DataBlock(blockNum);
-            int offset = i * BLOCK_SIZE;
-            int length = Math.min(BLOCK_SIZE, data.length - offset);
-            block.writeData(data, offset, length);
-            
-            dataBlocks.put(blockNum, block);
-            inode.addDataBlock(blockNum);
-            superblock.allocateBlock();
-        }
-        
-        inode.setFileSize(data.length);
-        inode.updateModifiedTime();
-        
-        // Calculate checksum
-        try {
-            MessageDigest md = MessageDigest.getInstance("MD5");
-            byte[] hash = md.digest(data);
-            StringBuilder sb = new StringBuilder();
-            for (byte b : hash) {
-                sb.append(String.format("%02x", b));
+            if (data == null) {
+                data = new byte[0];
             }
-            inode.setChecksum(sb.toString());
-        } catch (Exception e) {
-            // Ignore checksum error
+
+            int blocksNeeded = (data.length + BLOCK_SIZE - 1) / BLOCK_SIZE;
+            boolean needIndirect = blocksNeeded > Inode.DIRECT_BLOCK_LIMIT;
+            int totalNeeded = blocksNeeded + (needIndirect ? 1 : 0);
+
+            // Copy-on-Write: verify free blocks exist BEFORE touching old blocks
+            if (totalNeeded > superblock.getFreeBlocks()) {
+                System.err.println("Out of disk space (CoW requires " + totalNeeded + " free blocks)!");
+                return false;
+            }
+
+            List<Integer> newDirect = new ArrayList<>();
+            List<Integer> newIndirectData = new ArrayList<>();
+            int newIndirectPtr = -1;
+            List<Integer> allocated = new ArrayList<>(totalNeeded);
+
+            try {
+                if (needIndirect) {
+                    newIndirectPtr = allocBlockNumber();
+                    if (newIndirectPtr < 0) {
+                        throw new IllegalStateException("Failed to allocate indirect pointer block");
+                    }
+                    allocated.add(newIndirectPtr);
+                    superblock.allocateBlock();
+                }
+
+                for (int i = 0; i < blocksNeeded; i++) {
+                    int blockNum = allocBlockNumber();
+                    if (blockNum < 0) {
+                        throw new IllegalStateException("Out of disk space during CoW allocation");
+                    }
+                    allocated.add(blockNum);
+                    superblock.allocateBlock();
+
+                    DataBlock block = new DataBlock(blockNum);
+                    int offset = i * BLOCK_SIZE;
+                    int length = Math.min(BLOCK_SIZE, data.length - offset);
+                    block.writeData(data, offset, length);
+                    dataBlocks.put(blockNum, block);
+
+                    if (i < Inode.DIRECT_BLOCK_LIMIT) {
+                        newDirect.add(blockNum);
+                    } else {
+                        newIndirectData.add(blockNum);
+                    }
+                }
+            } catch (RuntimeException ex) {
+                for (int blk : allocated) {
+                    dataBlocks.remove(blk);
+                    freeBlockList.push(blk);
+                    superblock.freeBlock();
+                }
+                System.err.println("CoW write aborted: " + ex.getMessage());
+                return false;
+            }
+
+            List<Integer> oldBlocks = inode.getDataBlocks();
+            int oldIndirectPtr = inode.getIndirectBlock();
+            inode.setBlocks(newDirect, newIndirectPtr, newIndirectData);
+
+            for (int blockNum : oldBlocks) {
+                dataBlocks.remove(blockNum);
+                freeBlockList.push(blockNum);
+                superblock.freeBlock();
+            }
+            if (oldIndirectPtr >= 0) {
+                dataBlocks.remove(oldIndirectPtr);
+                freeBlockList.push(oldIndirectPtr);
+                superblock.freeBlock();
+            }
+
+            inode.setFileSize(data.length);
+            inode.updateModifiedTime();
+
+            try {
+                MessageDigest md = MessageDigest.getInstance("MD5");
+                byte[] hash = md.digest(data);
+                StringBuilder sb = new StringBuilder();
+                for (byte b : hash) {
+                    sb.append(String.format("%02x", b));
+                }
+                inode.setChecksum(sb.toString());
+            } catch (Exception e) {
+                // Ignore checksum error
+            }
+
+            return true;
+        } finally {
+            rwLock.writeLock().unlock();
         }
-        
-        return true;
     }
-    
+
     public byte[] readFile(int inodeNumber) {
-        Inode inode = inodeTable.get(inodeNumber);
-        if (inode == null || inode.isDirectory()) {
-            return null;
-        }
-        
-        inode.updateAccessTime();
-        
-        byte[] result = new byte[inode.getFileSize()];
-        int offset = 0;
-        
-        for (int blockNum : inode.getDataBlocks()) {
-            DataBlock block = dataBlocks.get(blockNum);
-            if (block != null) {
-                int length = Math.min(BLOCK_SIZE, result.length - offset);
-                block.readData(result, offset, length);
-                offset += length;
+        rwLock.readLock().lock();
+        try {
+            Inode inode = inodeTable.get(inodeNumber);
+            if (inode == null || inode.isDirectory()) {
+                return null;
             }
+
+            inode.updateAccessTime();
+
+            byte[] result = new byte[inode.getFileSize()];
+            int offset = 0;
+
+            for (int blockNum : inode.getDataBlocks()) {
+                DataBlock block = dataBlocks.get(blockNum);
+                if (block != null) {
+                    int length = Math.min(BLOCK_SIZE, result.length - offset);
+                    block.readData(result, offset, length);
+                    offset += length;
+                }
+            }
+
+            return result;
+        } finally {
+            rwLock.readLock().unlock();
         }
-        
-        return result;
     }
-    
+
     public boolean deleteFile(int inodeNumber) {
         if (inodeNumber == 0) {
             System.err.println("Cannot delete root directory!");
@@ -465,12 +540,19 @@ public class FileSystemSimulator {
             }
             directories.remove(inodeNumber);
         } else {
-            // Free data blocks
+            // Free direct, indirect data blocks, and indirect pointer block
             for (int blockNum : inode.getDataBlocks()) {
                 dataBlocks.remove(blockNum);
                 freeBlockList.push(blockNum);
                 superblock.freeBlock();
             }
+            if (inode.getIndirectBlock() >= 0) {
+                int ind = inode.getIndirectBlock();
+                dataBlocks.remove(ind);
+                freeBlockList.push(ind);
+                superblock.freeBlock();
+            }
+            inode.clearAllBlocks();
         }
         
         // Remove from parent directory

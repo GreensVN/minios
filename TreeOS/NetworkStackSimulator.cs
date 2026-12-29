@@ -36,31 +36,99 @@ namespace MiniOS.Network
         }
     }
     
-    // IP Packet
+    // IP Packet (RFC 791 + RFC 1071 16-bit Header Checksum)
     public class IPPacket
     {
         public byte Version { get; set; }
         public byte HeaderLength { get; set; }
+        public byte TTL { get; set; }
         public byte Protocol { get; set; }
+        public ushort Checksum { get; set; }
         public uint SourceIP { get; set; }
         public uint DestinationIP { get; set; }
         public byte[] Payload { get; set; }
-        
+
         public IPPacket()
         {
             Version = 4;
             HeaderLength = 20;
+            TTL = 64;
             Payload = new byte[0];
         }
-        
+
+        public ushort ComputeChecksum()
+        {
+            ushort totalLen = (ushort)(HeaderLength + (Payload != null ? Payload.Length : 0));
+            uint sum = 0;
+            ushort[] words = new ushort[]
+            {
+                (ushort)(((Version & 0x0F) << 12) | (((HeaderLength / 4) & 0x0F) << 8)),
+                totalLen,
+                0,
+                0,
+                (ushort)((TTL << 8) | Protocol),
+                0,
+                (ushort)((SourceIP >> 16) & 0xFFFF),
+                (ushort)(SourceIP & 0xFFFF),
+                (ushort)((DestinationIP >> 16) & 0xFFFF),
+                (ushort)(DestinationIP & 0xFFFF)
+            };
+
+            foreach (ushort w in words)
+                sum += w;
+            while ((sum >> 16) != 0)
+                sum = (sum & 0xFFFF) + (sum >> 16);
+
+            Checksum = (ushort)(~sum & 0xFFFF);
+            return Checksum;
+        }
+
+        public bool VerifyChecksum()
+        {
+            ushort saved = Checksum;
+            ushort computed = ComputeChecksum();
+            Checksum = saved;
+            return saved == computed;
+        }
+
         public static string IPToString(uint ip)
         {
             return $"{(ip >> 24) & 0xFF}.{(ip >> 16) & 0xFF}.{(ip >> 8) & 0xFF}.{ip & 0xFF}";
         }
-        
+
         public override string ToString()
         {
-            return $"IP: {IPToString(SourceIP)} -> {IPToString(DestinationIP)} Proto: {Protocol}";
+            return $"IP: {IPToString(SourceIP)} -> {IPToString(DestinationIP)} Proto: {Protocol} TTL: {TTL} Csum: 0x{Checksum:X4}";
+        }
+    }
+
+    // Routing Table Entry for Longest-Prefix Match (LPM)
+    public class RouteEntry
+    {
+        public uint Destination { get; set; }
+        public uint Netmask { get; set; }
+        public uint Gateway { get; set; }
+        public string InterfaceName { get; set; }
+        public int PrefixLength { get; set; }
+
+        public RouteEntry(uint destination, uint netmask, uint gateway, string interfaceName)
+        {
+            Destination = destination & netmask;
+            Netmask = netmask;
+            Gateway = gateway;
+            InterfaceName = interfaceName;
+            PrefixLength = CountPrefixBits(netmask);
+        }
+
+        private static int CountPrefixBits(uint mask)
+        {
+            int count = 0;
+            while (mask != 0)
+            {
+                count += (int)(mask & 1);
+                mask >>= 1;
+            }
+            return count;
         }
     }
     
@@ -202,6 +270,7 @@ namespace MiniOS.Network
         private List<Socket> sockets;
         private int nextSocketID;
         private Dictionary<ushort, Socket> portBindings;
+        private List<RouteEntry> routingTable;
         
         public NetworkStack()
         {
@@ -209,6 +278,7 @@ namespace MiniOS.Network
             sockets = new List<Socket>();
             nextSocketID = 1;
             portBindings = new Dictionary<ushort, Socket>();
+            routingTable = new List<RouteEntry>();
         }
         
         public NetworkInterface CreateInterface(string name)
@@ -225,6 +295,38 @@ namespace MiniOS.Network
             return socket;
         }
         
+        public void AddRoute(uint destination, uint netmask, uint gateway, string interfaceName)
+        {
+            routingTable.Add(new RouteEntry(destination, netmask, gateway, interfaceName));
+            routingTable.Sort((a, b) => b.PrefixLength.CompareTo(a.PrefixLength));
+        }
+
+        public RouteEntry LookupRoute(uint destinationIP)
+        {
+            RouteEntry best = null;
+            foreach (var entry in routingTable)
+            {
+                if ((destinationIP & entry.Netmask) == entry.Destination)
+                {
+                    if (best == null || entry.PrefixLength > best.PrefixLength)
+                        best = entry;
+                }
+            }
+            if (best != null) return best;
+
+            foreach (var iface in interfaces)
+            {
+                if (!iface.IsUp) continue;
+                var candidate = new RouteEntry(iface.IPAddress & iface.SubnetMask, iface.SubnetMask, iface.Gateway, iface.Name);
+                if ((destinationIP & candidate.Netmask) == candidate.Destination)
+                {
+                    if (best == null || candidate.PrefixLength > best.PrefixLength)
+                        best = candidate;
+                }
+            }
+            return best;
+        }
+
         public int InterfaceCount => interfaces.Count;
         public int SocketCount => sockets.Count;
 
@@ -304,7 +406,6 @@ namespace MiniOS.Network
             PacketsSent++;
             Console.WriteLine($"[TCP] Sent: {syn}");
             
-            Thread.Sleep(10);
             
             // SYN-ACK (simulated from remote peer)
             var synAck = new TCPSegment
@@ -318,7 +419,6 @@ namespace MiniOS.Network
             PacketsReceived++;
             Console.WriteLine($"[TCP] Received: {synAck}");
             
-            Thread.Sleep(10);
             
             // ACK
             socket.SequenceNumber = clientIsn + 1;
@@ -366,23 +466,60 @@ namespace MiniOS.Network
         public void CloseSocket(Socket socket)
         {
             if (socket == null || socket.State == "CLOSED") return;
-            socket.State = "FIN_WAIT";
-            
+
+            // Standard 4-way TCP teardown: ESTABLISHED -> FIN_WAIT_1 -> FIN_WAIT_2 -> TIME_WAIT -> CLOSED
+            socket.State = "FIN_WAIT_1";
             var fin = new TCPSegment
             {
                 SourcePort = socket.LocalPort,
                 DestinationPort = socket.RemotePort,
-                Flags = TCPSegment.FIN | TCPSegment.ACK
+                Flags = TCPSegment.FIN | TCPSegment.ACK,
+                SequenceNumber = socket.SequenceNumber,
+                AcknowledgmentNumber = socket.AckNumber
             };
-            
-            fin.SequenceNumber = socket.SequenceNumber;
-            fin.AcknowledgmentNumber = socket.AckNumber;
+            socket.SequenceNumber += 1;
             PacketsSent++;
-            Console.WriteLine($"[TCP] Closing connection: {fin}");
-            
-            Thread.Sleep(10);
+            Console.WriteLine($"[TCP] [{socket.State}] Sent FIN: {fin}");
+
+            var peerAck = new TCPSegment
+            {
+                SourcePort = socket.RemotePort,
+                DestinationPort = socket.LocalPort,
+                Flags = TCPSegment.ACK,
+                SequenceNumber = socket.AckNumber,
+                AcknowledgmentNumber = socket.SequenceNumber
+            };
+            PacketsReceived++;
+            socket.State = "FIN_WAIT_2";
+            Console.WriteLine($"[TCP] [{socket.State}] Received ACK: {peerAck}");
+
+            var peerFin = new TCPSegment
+            {
+                SourcePort = socket.RemotePort,
+                DestinationPort = socket.LocalPort,
+                Flags = TCPSegment.FIN | TCPSegment.ACK,
+                SequenceNumber = socket.AckNumber,
+                AcknowledgmentNumber = socket.SequenceNumber
+            };
+            socket.AckNumber += 1;
+            PacketsReceived++;
+            socket.State = "TIME_WAIT";
+            Console.WriteLine($"[TCP] [{socket.State}] Received FIN: {peerFin}");
+
+            var finalAck = new TCPSegment
+            {
+                SourcePort = socket.LocalPort,
+                DestinationPort = socket.RemotePort,
+                Flags = TCPSegment.ACK,
+                SequenceNumber = socket.SequenceNumber,
+                AcknowledgmentNumber = socket.AckNumber
+            };
+            PacketsSent++;
+            Console.WriteLine($"[TCP] Sent final ACK: {finalAck}");
+
             socket.State = "CLOSED";
-            
+            Console.WriteLine($"[TCP] Socket {socket.SocketID} state -> CLOSED");
+
             if (socket.LocalPort != 0 && portBindings.TryGetValue(socket.LocalPort, out var bound) && ReferenceEquals(bound, socket))
                 portBindings.Remove(socket.LocalPort);
         }
