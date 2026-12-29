@@ -338,9 +338,55 @@ const MiniOSDesktop = () => {
     setCalcDisplay(calcDisplay + val);
   };
 
+  const safeEvalArithmetic = (expr) => {
+    const tokens = expr.replace(/\s+/g, '').match(/\d*\.\d+|\d+|[+\-*/()%]/g);
+    if (!tokens || tokens.join('') !== expr.replace(/\s+/g, '')) {
+      throw new Error('Invalid expression');
+    }
+    let pos = 0;
+    const parseExpr = () => {
+      let left = parseTerm();
+      while (tokens[pos] === '+' || tokens[pos] === '-') {
+        const op = tokens[pos++];
+        const right = parseTerm();
+        left = op === '+' ? left + right : left - right;
+      }
+      return left;
+    };
+    const parseTerm = () => {
+      let left = parseFactor();
+      while (tokens[pos] === '*' || tokens[pos] === '/' || tokens[pos] === '%') {
+        const op = tokens[pos++];
+        const right = parseFactor();
+        if ((op === '/' || op === '%') && right === 0) throw new Error('Division by zero');
+        left = op === '*' ? left * right : op === '/' ? left / right : left % right;
+      }
+      return left;
+    };
+    const parseFactor = () => {
+      if (tokens[pos] === '+') { pos++; return parseFactor(); }
+      if (tokens[pos] === '-') { pos++; return -parseFactor(); }
+      if (tokens[pos] === '(') {
+        pos++;
+        const val = parseExpr();
+        if (tokens[pos++] !== ')') throw new Error('Unmatched parenthesis');
+        return val;
+      }
+      const num = Number(tokens[pos++]);
+      if (!Number.isFinite(num)) throw new Error('Invalid number');
+      return num;
+    };
+    const result = parseExpr();
+    if (pos !== tokens.length || !Number.isFinite(result)) {
+      throw new Error('Invalid expression');
+    }
+    return result;
+  };
+
   const calcEqual = () => {
+    if (!calcDisplay.trim()) return;
     try {
-      setCalcDisplay(eval(calcDisplay).toString());
+      setCalcDisplay(safeEvalArithmetic(calcDisplay).toString());
     } catch {
       setCalcDisplay('Error');
       setTimeout(() => setCalcDisplay(''), 1000);
@@ -364,8 +410,6 @@ const MiniOSDesktop = () => {
   const Window = ({ window: win }) => {
     const [isDragging, setIsDragging] = useState(false);
     const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
-
-    if (win.minimized) return null;
 
     const handleMouseDown = (e) => {
       if (e.target.closest('.window-controls')) return;
@@ -402,6 +446,8 @@ const MiniOSDesktop = () => {
         };
       }
     }, [isDragging]);
+
+    if (win.minimized) return null;
 
     return (
       <div
