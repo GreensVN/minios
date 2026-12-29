@@ -827,6 +827,58 @@ class LLVMBackend(IRBackend):
         if name == "slice_ptr":
             self.w(f"  {d} = extractvalue {self.tv(A[0], env)}, 0")
             return
+        # ---- Native LLVM bit intrinsics (không cần C-shim g_ll_*) ----
+        if name in ("popcount", "clz", "ctz", "bswap"):
+            xty = self.ty(A[0].type)
+            xv = self.val(A[0], env)
+            if xty != "i64":
+                x64 = self.tmp("b64")
+                self.w(f"  {x64} = zext {xty} {xv} to i64")
+            else:
+                x64 = xv
+            rty = self.ty(ins.type)
+            raw = self.tmp("bi") if rty != "i64" else d
+            if name == "popcount":
+                self._decl("llvm.ctpop.i64", "declare i64 @llvm.ctpop.i64(i64)")
+                self.w(f"  {raw} = call i64 @llvm.ctpop.i64(i64 {x64})")
+            elif name == "clz":
+                self._decl("llvm.ctlz.i64", "declare i64 @llvm.ctlz.i64(i64, i1)")
+                self.w(f"  {raw} = call i64 @llvm.ctlz.i64(i64 {x64}, i1 false)")
+            elif name == "ctz":
+                self._decl("llvm.cttz.i64", "declare i64 @llvm.cttz.i64(i64, i1)")
+                self.w(f"  {raw} = call i64 @llvm.cttz.i64(i64 {x64}, i1 false)")
+            else:  # bswap
+                self._decl("llvm.bswap.i64", "declare i64 @llvm.bswap.i64(i64)")
+                self.w(f"  {raw} = call i64 @llvm.bswap.i64(i64 {x64})")
+            if rty != "i64":
+                self.w(f"  {d} = trunc i64 {raw} to {rty}")
+            return
+        if name in ("rotl", "rotr"):
+            xty = self.ty(A[0].type)
+            xv = self.val(A[0], env)
+            if xty != "i64":
+                x64 = self.tmp("r64")
+                self.w(f"  {x64} = zext {xty} {xv} to i64")
+            else:
+                x64 = xv
+            nty = self.ty(A[1].type)
+            nv = self.val(A[1], env)
+            if nty != "i64":
+                n64 = self.tmp("rn64")
+                self.w(f"  {n64} = zext {nty} {nv} to i64")
+            else:
+                n64 = nv
+            rty = self.ty(ins.type)
+            raw = self.tmp("rot") if rty != "i64" else d
+            if name == "rotl":
+                self._decl("llvm.fshl.i64", "declare i64 @llvm.fshl.i64(i64, i64, i64)")
+                self.w(f"  {raw} = call i64 @llvm.fshl.i64(i64 {x64}, i64 {x64}, i64 {n64})")
+            else:
+                self._decl("llvm.fshr.i64", "declare i64 @llvm.fshr.i64(i64, i64, i64)")
+                self.w(f"  {raw} = call i64 @llvm.fshr.i64(i64 {x64}, i64 {x64}, i64 {n64})")
+            if rty != "i64":
+                self.w(f"  {d} = trunc i64 {raw} to {rty}")
+            return
         # ---- các intrinsic còn lại: gọi hàm runtime tương ứng ----
         # Runtime của G là header 'static inline' nên object LLVM không thấy;
         # shim C (xem driver._LLVM_SHIM) xuất chúng ra ngoài dòng.
@@ -848,12 +900,6 @@ class LLVMBackend(IRBackend):
 #: intrinsic IR -> hàm runtime (do shim C xuất). Chỉ những thứ ánh xạ 1-1
 #: được; phần định dạng phức tạp vẫn bị từ chối tường minh.
 _RUNTIME_INTRINSICS = {
-    "popcount": ("g_ll_popcount", "int"),
-    "clz": ("g_ll_clz", "int"),
-    "ctz": ("g_ll_ctz", "int"),
-    "bswap": ("g_ll_bswap", "int"),
-    "rotl": ("g_ll_rotl", "int"),
-    "rotr": ("g_ll_rotr", "int"),
     "g_alloc": ("g_ll_calloc", "ptr"),
     "alloc": ("g_ll_calloc", "ptr"),
     "g_free": ("g_ll_free", "void"),

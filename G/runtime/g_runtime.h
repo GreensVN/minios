@@ -170,8 +170,17 @@ G_INL void g_nop(void) { __asm__ __volatile__("" ::: "memory"); }
 #endif
 
 G_NOBUILTIN void* memcpy(void* d, const void* s, size_t n) {
-    unsigned char* dp = (unsigned char*)d; const unsigned char* sp = (const unsigned char*)s;
-    for (size_t i = 0; i < n; i++) dp[i] = sp[i];
+    unsigned char* dp = (unsigned char*)d;
+    const unsigned char* sp = (const unsigned char*)s;
+    if (n >= 16 && (((uintptr_t)dp & 7u) == ((uintptr_t)sp & 7u))) {
+        while (((uintptr_t)dp & 7u) && n) { *dp++ = *sp++; n--; }
+        uint64_t* dw = (uint64_t*)dp;
+        const uint64_t* sw = (const uint64_t*)sp;
+        while (n >= 8) { *dw++ = *sw++; n -= 8; }
+        dp = (unsigned char*)dw;
+        sp = (const unsigned char*)sw;
+    }
+    while (n--) *dp++ = *sp++;
     return d;
 }
 G_NOBUILTIN void* memmove(void* d, const void* s, size_t n) {
@@ -182,7 +191,16 @@ G_NOBUILTIN void* memmove(void* d, const void* s, size_t n) {
 }
 G_NOBUILTIN void* memset(void* d, int c, size_t n) {
     unsigned char* dp = (unsigned char*)d;
-    for (size_t i = 0; i < n; i++) dp[i] = (unsigned char)c;
+    unsigned char b = (unsigned char)c;
+    if (n >= 16) {
+        while (((uintptr_t)dp & 7u) && n) { *dp++ = b; n--; }
+        uint64_t w = (uint64_t)b;
+        w |= w << 8; w |= w << 16; w |= w << 32;
+        uint64_t* dw = (uint64_t*)dp;
+        while (n >= 8) { *dw++ = w; n -= 8; }
+        dp = (unsigned char*)dw;
+    }
+    while (n--) *dp++ = b;
     return d;
 }
 G_NOBUILTIN int memcmp(const void* a, const void* b, size_t n) {
@@ -213,13 +231,31 @@ _Noreturn static inline void g_todo(const char* w) { (void)w; g_cli(); for (;;) 
 #include <time.h>
 #include <unistd.h>
 #include <stdarg.h>
+#ifdef G_THREAD_SAFE
+#include <stdatomic.h>
+#endif
 
 /* Mã màu ANSI — chỉ bật khi stderr là terminal (đường ống/redirect -> chuỗi
  * rỗng, giữ output sạch để so khớp test). Kiểm tra isatty một lần rồi nhớ. */
 G_INL const char* g_tcolor(const char* code) {
+#ifdef STDERR_FILENO
+    int fd = STDERR_FILENO;
+#else
+    int fd = 2;
+#endif
+#ifdef G_THREAD_SAFE
+    static _Atomic int tty = -1;
+    int v = atomic_load(&tty);
+    if (v < 0) {
+        v = isatty(fd);
+        atomic_store(&tty, v);
+    }
+    return v ? code : "";
+#else
     static int tty = -1;
-    if (tty < 0) tty = isatty(fileno(stderr));
+    if (tty < 0) tty = isatty(fd);
     return tty ? code : "";
+#endif
 }
 
 /* ---- Cấp phát bộ nhớ (Zig/Rust style) ---- */
@@ -227,8 +263,21 @@ G_INL const char* g_tcolor(const char* code) {
 #define g_realloc(p, T, n)   ((T*)realloc((p), sizeof(T) * (size_t)(n)))
 #define g_free(p)            free((void*)(p))
 
+/* ---- Tùy chọn an toàn đa luồng (-DG_THREAD_SAFE) dùng C11 <stdatomic.h> ---- */
+#ifdef G_THREAD_SAFE
+static _Atomic int g_panic_lock = 0;
+typedef void (*g_panic_hook_t)(const char*);
+static _Atomic(g_panic_hook_t) g_panic_hook = (g_panic_hook_t)0;
+G_INL void g_set_panic_hook(g_panic_hook_t fn) { atomic_store(&g_panic_hook, fn); }
+#endif
+
 /* ---- panic: dừng chương trình (giống Rust) ---- */
 _Noreturn static inline void g_panic(const char* msg) {
+#ifdef G_THREAD_SAFE
+    while (atomic_exchange(&g_panic_lock, 1)) {}
+    g_panic_hook_t hook = atomic_load(&g_panic_hook);
+    if (hook) hook(msg);
+#endif
     fprintf(stderr, "\033[1;31mG panic:\033[0m %s\n", msg);
     exit(101);
 }
@@ -246,9 +295,18 @@ _Noreturn static inline void g_todo(const char* where) {
 /* ---- Khung kiểm thử (test framework): đếm pass/fail toàn cục ----
  * 'check_eq'/'check_ne' ghi nhận kết quả rồi tiếp tục (không dừng); 'test_summary'
  * in tổng kết và trả về SỐ ca trượt (dùng làm mã thoát của 'main' rất tiện). */
+#ifdef G_THREAD_SAFE
+static _Atomic int g_test_pass = 0;
+static _Atomic int g_test_fail = 0;
+G_INL void g_test_record(bool ok) {
+    if (ok) atomic_fetch_add(&g_test_pass, 1);
+    else    atomic_fetch_add(&g_test_fail, 1);
+}
+#else
 static int g_test_pass = 0;
 static int g_test_fail = 0;
 G_INL void g_test_record(bool ok) { if (ok) g_test_pass++; else g_test_fail++; }
+#endif
 G_INL int g_test_summary(void) {
     int total = g_test_pass + g_test_fail;
     if (g_test_fail == 0)
