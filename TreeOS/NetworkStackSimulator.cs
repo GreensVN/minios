@@ -1,4 +1,4 @@
-// NetworkStackSimulator.cs - Mô phỏng Network Stack cho MiniOS v4.2
+// NetworkStackSimulator.cs - Mô phỏng Network Stack cho MiniOS v4.4
 // Compile: csc NetworkStackSimulator.cs
 // hoặc: dotnet run NetworkStackSimulator.cs
 
@@ -138,6 +138,7 @@ namespace MiniOS.Network
         
         private Queue<EthernetFrame> rxQueue;
         private Queue<EthernetFrame> txQueue;
+        private static readonly Random macRng = new Random();
         
         public NetworkInterface(string name)
         {
@@ -147,9 +148,11 @@ namespace MiniOS.Network
             txQueue = new Queue<EthernetFrame>();
             IsUp = false;
             
-            // Generate random MAC
-            Random rand = new Random();
-            rand.NextBytes(MACAddress);
+            // Generate locally administered unicast MAC using shared RNG
+            lock (macRng)
+            {
+                macRng.NextBytes(MACAddress);
+            }
             MACAddress[0] = (byte)((MACAddress[0] & 0xFE) | 0x02); // Local MAC
         }
         
@@ -222,10 +225,29 @@ namespace MiniOS.Network
             return socket;
         }
         
+        public int InterfaceCount => interfaces.Count;
+        public int SocketCount => sockets.Count;
+
+        private ushort nextEphemeralPort = 49152;
+
+        private ushort AllocateEphemeralPort()
+        {
+            for (int attempts = 0; attempts < 16384; attempts++)
+            {
+                ushort candidate = nextEphemeralPort;
+                nextEphemeralPort = (nextEphemeralPort == 65535) ? (ushort)49152 : (ushort)(nextEphemeralPort + 1);
+                if (!portBindings.ContainsKey(candidate))
+                    return candidate;
+            }
+            return 0;
+        }
+
         public bool BindSocket(Socket socket, uint ip, ushort port)
         {
-            if (portBindings.ContainsKey(port))
+            if (socket == null || port == 0 || portBindings.ContainsKey(port))
                 return false;
+            if (socket.LocalPort != 0 && portBindings.TryGetValue(socket.LocalPort, out var existing) && ReferenceEquals(existing, socket))
+                portBindings.Remove(socket.LocalPort);
             
             socket.LocalIP = ip;
             socket.LocalPort = port;
@@ -236,6 +258,18 @@ namespace MiniOS.Network
         
         public bool ConnectSocket(Socket socket, uint remoteIP, ushort remotePort)
         {
+            if (socket == null || remotePort == 0 || socket.State == "ESTABLISHED" || socket.State == "SYN_SENT")
+                return false;
+
+            if (socket.LocalPort == 0)
+            {
+                ushort ephemeral = AllocateEphemeralPort();
+                if (ephemeral == 0)
+                    return false;
+                socket.LocalPort = ephemeral;
+                portBindings[ephemeral] = socket;
+            }
+
             socket.RemoteIP = remoteIP;
             socket.RemotePort = remotePort;
             socket.State = "SYN_SENT";
@@ -306,6 +340,7 @@ namespace MiniOS.Network
         
         public void SendData(Socket socket, byte[] data)
         {
+            if (socket == null || data == null) return;
             if (socket.State != "ESTABLISHED")
             {
                 Console.WriteLine($"[TCP] Socket {socket.SocketID} not connected");
@@ -330,6 +365,7 @@ namespace MiniOS.Network
         
         public void CloseSocket(Socket socket)
         {
+            if (socket == null || socket.State == "CLOSED") return;
             socket.State = "FIN_WAIT";
             
             var fin = new TCPSegment
@@ -347,7 +383,7 @@ namespace MiniOS.Network
             Thread.Sleep(10);
             socket.State = "CLOSED";
             
-            if (portBindings.ContainsKey(socket.LocalPort))
+            if (socket.LocalPort != 0 && portBindings.TryGetValue(socket.LocalPort, out var bound) && ReferenceEquals(bound, socket))
                 portBindings.Remove(socket.LocalPort);
         }
         
@@ -392,17 +428,25 @@ namespace MiniOS.Network
     {
         static uint ParseIP(string ip)
         {
-            var parts = ip.Split('.');
-            return ((uint)byte.Parse(parts[0]) << 24) |
-                   ((uint)byte.Parse(parts[1]) << 16) |
-                   ((uint)byte.Parse(parts[2]) << 8) |
-                   (uint)byte.Parse(parts[3]);
+            if (string.IsNullOrWhiteSpace(ip))
+                throw new ArgumentException("IP address cannot be empty.");
+            var parts = ip.Trim().Split('.');
+            if (parts.Length != 4)
+                throw new ArgumentException($"Invalid IPv4 address: {ip}");
+            uint result = 0;
+            for (int i = 0; i < 4; i++)
+            {
+                if (!byte.TryParse(parts[i], out byte octet))
+                    throw new ArgumentException($"Invalid IPv4 octet '{parts[i]}' in {ip}");
+                result = (result << 8) | octet;
+            }
+            return result;
         }
         
         static void Main(string[] args)
         {
             Console.WriteLine("╔════════════════════════════════════════════════════════════╗");
-            Console.WriteLine("║       MiniOS Network Stack Simulator v4.2                  ║");
+            Console.WriteLine("║       MiniOS Network Stack Simulator v4.4                  ║");
             Console.WriteLine("╚════════════════════════════════════════════════════════════╝");
             Console.WriteLine();
             
@@ -446,8 +490,8 @@ namespace MiniOS.Network
             
             // Statistics
             Console.WriteLine("\n=== Network Statistics ===");
-            Console.WriteLine("Total Interfaces: 1");
-            Console.WriteLine("Total Sockets: 1");
+            Console.WriteLine($"Total Interfaces: {netStack.InterfaceCount}");
+            Console.WriteLine($"Total Sockets: {netStack.SocketCount}");
             Console.WriteLine($"Packets Sent: {netStack.PacketsSent} ({netStack.BytesSent} payload bytes)");
             Console.WriteLine($"Packets Received: {netStack.PacketsReceived}");
             

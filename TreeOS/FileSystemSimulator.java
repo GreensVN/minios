@@ -1,4 +1,4 @@
-// FileSystemSimulator.java - Enhanced Filesystem cho MiniOS v4.2
+// FileSystemSimulator.java - Enhanced Filesystem cho MiniOS v4.4
 // Compile: javac FileSystemSimulator.java
 // Run: java FileSystemSimulator
 
@@ -60,6 +60,7 @@ class Inode {
     public void setFileSize(int size) { this.fileSize = size; }
     public void setPermissions(int perms) { this.permissions = perms; }
     public void setChecksum(String sum) { this.checksum = sum; }
+    public void setParentInode(int parent) { this.parentInode = parent; }
     public void incrementLinkCount() { linkCount++; }
     public void decrementLinkCount() { linkCount--; }
     
@@ -125,13 +126,21 @@ class DataBlock {
     public byte[] getData() { return data; }
     public boolean isDirty() { return dirty; }
     
-    public void writeData(byte[] src, int offset, int length) {
-        System.arraycopy(src, 0, data, offset, Math.min(length, BLOCK_SIZE - offset));
+    public void writeData(byte[] src, int srcOffset, int length) {
+        if (src == null || srcOffset < 0 || length <= 0 || srcOffset >= src.length) {
+            return;
+        }
+        int toCopy = Math.min(Math.min(length, BLOCK_SIZE), src.length - srcOffset);
+        System.arraycopy(src, srcOffset, data, 0, toCopy);
         dirty = true;
     }
     
-    public void readData(byte[] dest, int offset, int length) {
-        System.arraycopy(data, offset, dest, 0, Math.min(length, BLOCK_SIZE - offset));
+    public void readData(byte[] dest, int destOffset, int length) {
+        if (dest == null || destOffset < 0 || length <= 0 || destOffset >= dest.length) {
+            return;
+        }
+        int toCopy = Math.min(Math.min(length, BLOCK_SIZE), dest.length - destOffset);
+        System.arraycopy(data, 0, dest, destOffset, toCopy);
     }
     
     public void clear() {
@@ -275,7 +284,21 @@ public class FileSystemSimulator {
         return false;
     }
 
+    private boolean isValidEntryName(String name, boolean allowRoot) {
+        if (name == null || name.isEmpty()) return false;
+        if (allowRoot && "/".equals(name)) return true;
+        return !name.contains("/") && !".".equals(name) && !"..".equals(name);
+    }
+
     public int createDirectory(String name, int parentInode) {
+        if (!isValidEntryName(name, parentInode < 0)) {
+            System.err.println("Invalid directory name: " + name);
+            return -1;
+        }
+        if (parentInode >= 0 && !directories.containsKey(parentInode)) {
+            System.err.println("Parent directory does not exist: " + parentInode);
+            return -1;
+        }
         if (parentInode >= 0 && hasDuplicateEntry(parentInode, name)) {
             System.err.println("Directory already exists: " + name);
             return -1;
@@ -303,6 +326,14 @@ public class FileSystemSimulator {
     }
     
     public int createFile(String name, int parentInode) {
+        if (!isValidEntryName(name, false)) {
+            System.err.println("Invalid file name: " + name);
+            return -1;
+        }
+        if (!directories.containsKey(parentInode)) {
+            System.err.println("Parent directory does not exist: " + parentInode);
+            return -1;
+        }
         if (hasDuplicateEntry(parentInode, name)) {
             System.err.println("File already exists: " + name);
             return -1;
@@ -330,6 +361,9 @@ public class FileSystemSimulator {
         Inode inode = inodeTable.get(inodeNumber);
         if (inode == null || inode.isDirectory()) {
             return false;
+        }
+        if (data == null) {
+            data = new byte[0];
         }
         
         int blocksNeeded = (data.length + BLOCK_SIZE - 1) / BLOCK_SIZE;
@@ -411,9 +445,16 @@ public class FileSystemSimulator {
             System.err.println("Cannot delete root directory!");
             return false;
         }
+        if (openFiles.contains(inodeNumber)) {
+            System.err.println("Cannot delete open file: inode " + inodeNumber);
+            return false;
+        }
         Inode inode = inodeTable.get(inodeNumber);
         if (inode == null) {
             return false;
+        }
+        if (currentDirectory == inodeNumber) {
+            currentDirectory = Math.max(0, inode.getParentInode());
         }
         
         if (inode.isDirectory()) {
@@ -467,13 +508,21 @@ public class FileSystemSimulator {
     }
     
     public int findFile(String path) {
+        if (path == null || path.isEmpty()) return -1;
         if (path.equals("/")) return 0;
         
         String[] parts = path.split("/");
-        int currentInode = 0;
+        int currentInode = path.startsWith("/") ? 0 : currentDirectory;
         
         for (String part : parts) {
-            if (part.isEmpty()) continue;
+            if (part.isEmpty() || part.equals(".")) continue;
+            if (part.equals("..")) {
+                Inode cur = inodeTable.get(currentInode);
+                if (cur != null && cur.getParentInode() >= 0) {
+                    currentInode = cur.getParentInode();
+                }
+                continue;
+            }
             
             List<DirectoryEntry> entries = directories.get(currentInode);
             if (entries == null) return -1;
@@ -504,24 +553,43 @@ public class FileSystemSimulator {
     }
     
     public boolean moveFile(int inodeNumber, int newParent) {
+        if (inodeNumber == 0 || inodeNumber == newParent) return false;
         Inode inode = inodeTable.get(inodeNumber);
         if (inode == null) return false;
-        
+
+        List<DirectoryEntry> newDir = directories.get(newParent);
+        if (newDir == null || hasDuplicateEntry(newParent, inode.getFileName())) {
+            return false;
+        }
+
+        // Prevent moving a directory into one of its own descendants
+        if (inode.isDirectory()) {
+            int probe = newParent;
+            while (probe >= 0) {
+                if (probe == inodeNumber) return false;
+                Inode p = inodeTable.get(probe);
+                probe = (p != null) ? p.getParentInode() : -1;
+            }
+        }
+
         int oldParent = inode.getParentInode();
+        if (oldParent == newParent) return true;
+
         if (oldParent >= 0) {
             List<DirectoryEntry> oldDir = directories.get(oldParent);
             if (oldDir != null) {
                 oldDir.removeIf(entry -> entry.getInodeNumber() == inodeNumber);
+                Inode oldParentInode = inodeTable.get(oldParent);
+                if (oldParentInode != null) oldParentInode.updateModifiedTime();
             }
         }
-        
-        List<DirectoryEntry> newDir = directories.get(newParent);
-        if (newDir != null) {
-            newDir.add(new DirectoryEntry(inode.getFileName(), inodeNumber, inode.isDirectory()));
-            return true;
-        }
-        
-        return false;
+
+        newDir.add(new DirectoryEntry(inode.getFileName(), inodeNumber, inode.isDirectory()));
+        inode.setParentInode(newParent);
+        inode.updateModifiedTime();
+        Inode newParentInode = inodeTable.get(newParent);
+        if (newParentInode != null) newParentInode.updateModifiedTime();
+        return true;
     }
     
     public void printStats() {
@@ -561,15 +629,15 @@ public class FileSystemSimulator {
         }
         
         dataBlocks = newBlocks;
-        nextBlockNumber = newBlockNum;
         freeBlockList.clear();
+        nextBlockNumber = newBlockNum;
         System.out.println("[FS] Defragmentation complete. Blocks compacted from scattered to " + newBlockNum);
     }
     
     // Main test method
     public static void main(String[] args) {
         System.out.println("╔════════════════════════════════════════════════════════════╗");
-        System.out.println("║        MiniOS Filesystem Simulator v4.2 Enhanced          ║");
+        System.out.println("║        MiniOS Filesystem Simulator v4.4 Enhanced          ║");
         System.out.println("╚════════════════════════════════════════════════════════════╝");
         System.out.println();
         
@@ -592,7 +660,7 @@ public class FileSystemSimulator {
         // Create files
         System.out.println("[FS] Creating files...");
         int readme = fs.createFile("README.md", 0);
-        String readmeContent = "# MiniOS v4.2\n\nWelcome to MiniOS Enhanced!\n\n" +
+        String readmeContent = "# MiniOS v4.4\n\nWelcome to MiniOS Enhanced!\n\n" +
                               "This is an advanced educational operating system.\n\n" +
                               "Features:\n- Memory Management\n- Process Scheduling\n" +
                               "- Filesystem\n- Network Stack\n";
@@ -637,8 +705,21 @@ public class FileSystemSimulator {
         // Statistics
         fs.printStats();
         
-        // Defragment
+        // Multi-block write/read integrity test (> 2 blocks = 10 KB)
+        int bigFile = fs.createFile("large_payload.bin", tmp);
+        byte[] payload = new byte[10240];
+        for (int i = 0; i < payload.length; i++) {
+            payload[i] = (byte)((i * 31 + 7) & 0xFF);
+        }
+        fs.writeFile(bigFile, payload);
+        byte[] readBack = fs.readFile(bigFile);
+        boolean multiBlockOk = Arrays.equals(payload, readBack);
+        System.out.println("\n[FS] Multi-block (10 KB) integrity check: " + (multiBlockOk ? "PASS" : "FAIL"));
+
+        // Defragment & re-verify
         fs.defragment();
+        boolean postDefragOk = Arrays.equals(payload, fs.readFile(bigFile));
+        System.out.println("[FS] Post-defrag integrity check: " + (postDefragOk ? "PASS" : "FAIL"));
         
         System.out.println("\n[FS] Filesystem operations completed successfully!");
     }
