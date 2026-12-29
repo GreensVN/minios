@@ -429,13 +429,22 @@ detect_memory:
     jcxz .e820_skip
     cmp dword [es:di + 16], 1           ; type 1 = usable RAM
     jne .e820_next
-    cmp dword [es:di + 4], 0            ; base >= 4 GiB: ignore
-    jne .e820_next
+    cmp dword [es:di + 4], 0            ; base >= 4 GiB: count length if below 32-bit cap
+    jne .e820_hi_base
     cmp dword [es:di], 0x100000         ; only count RAM above 1 MiB
     jb .e820_next
-    mov eax, [es:di + 8]                ; length (low dword) -> KiB
-    shr eax, 10
+.e820_hi_base:
+    mov eax, [es:di + 8]                ; 64-bit length (EDX:EAX) >> 10 -> KiB
+    mov edx, [es:di + 12]
+    shrd eax, edx, 10
+    shr edx, 10
+    test edx, edx
+    jz .e820_add
+    mov eax, 0xFFFFFFFF                 ; saturate at 4 TiB KiB cap
+.e820_add:
     add [boot_info.mem_upper], eax
+    jnc .e820_next
+    mov dword [boot_info.mem_upper], 0xFFFFFFFF
 .e820_next:
     inc bp
     add di, 24

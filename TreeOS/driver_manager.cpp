@@ -126,6 +126,9 @@ class ATADriver : public Driver {
     static const uint16_t CTRL = 0x3F6;
 
     uint32_t sectorCount;
+    uint64_t sectorCount48;
+    bool     lba48Supported;
+    volatile bool irqFired;
     char model[41];
 
     void delay400ns() { for (int i = 0; i < 4; i++) PortIO::inb(CTRL); }
@@ -151,9 +154,21 @@ class ATADriver : public Driver {
         PortIO::outb(IO + 5, static_cast<uint8_t>(lba >> 16));
         PortIO::outb(IO + 7, cmd);
     }
+    void setupLBA48(uint64_t lba, uint8_t cmd) {
+        PortIO::outb(IO + 6, 0x40);                  // master, LBA mode
+        PortIO::outb(IO + 2, 0);                     // sector count high
+        PortIO::outb(IO + 3, static_cast<uint8_t>(lba >> 24));
+        PortIO::outb(IO + 4, static_cast<uint8_t>(lba >> 32));
+        PortIO::outb(IO + 5, static_cast<uint8_t>(lba >> 40));
+        PortIO::outb(IO + 2, 1);                     // sector count low
+        PortIO::outb(IO + 3, static_cast<uint8_t>(lba));
+        PortIO::outb(IO + 4, static_cast<uint8_t>(lba >> 8));
+        PortIO::outb(IO + 5, static_cast<uint8_t>(lba >> 16));
+        PortIO::outb(IO + 7, cmd);
+    }
 
 public:
-    ATADriver() : Driver("ATA/IDE Disk", DRIVER_ATA, 14), sectorCount(0) {
+    ATADriver() : Driver("ATA/IDE Disk", DRIVER_ATA, 14), sectorCount(0), sectorCount48(0), lba48Supported(false), irqFired(false) {
         for (int i = 0; i < 41; i++) model[i] = 0;
     }
 
@@ -180,14 +195,35 @@ public:
         model[40] = 0;
         for (int i = 39; i >= 0 && model[i] == ' '; i--) model[i] = 0;
         sectorCount = (static_cast<uint32_t>(ident[61]) << 16) | ident[60];
+        lba48Supported = (ident[83] & (1u << 10)) != 0;
+        if (lba48Supported) {
+            sectorCount48 = static_cast<uint64_t>(ident[100]) |
+                            (static_cast<uint64_t>(ident[101]) << 16) |
+                            (static_cast<uint64_t>(ident[102]) << 32) |
+                            (static_cast<uint64_t>(ident[103]) << 48);
+            if (sectorCount == 0 && sectorCount48 > 0) {
+                sectorCount = sectorCount48 > 0xFFFFFFFFULL ? 0xFFFFFFFFu : static_cast<uint32_t>(sectorCount48);
+            }
+        }
         if (sectorCount == 0) return false;
         initialized = true;
         return true;
     }
 
+    void handleInterrupt() override {
+        (void)PortIO::inb(IO + 7);                   // acknowledge ATA IRQ 14
+        irqFired = true;
+    }
+
     bool readSector(uint32_t lba, uint8_t *buf) {
-        if (!initialized || !buf || lba >= sectorCount || lba >= 0x10000000u || !waitNotBusy()) return false;
-        setupLBA(lba, 0x20);
+        if (!initialized || !buf || lba >= sectorCount || !waitNotBusy()) return false;
+        irqFired = false;
+        if (lba >= 0x10000000u) {
+            if (!lba48Supported) return false;
+            setupLBA48(static_cast<uint64_t>(lba), 0x24); // READ SECTORS EXT
+        } else {
+            setupLBA(lba, 0x20);
+        }
         if (!waitNotBusy() || !waitDRQ()) return false;
         for (int i = 0; i < 256; i++) {
             uint16_t w = PortIO::inw(IO);
@@ -199,8 +235,14 @@ public:
     }
 
     bool writeSector(uint32_t lba, const uint8_t *buf) {
-        if (!initialized || !buf || lba >= sectorCount || lba >= 0x10000000u || !waitNotBusy()) return false;
-        setupLBA(lba, 0x30);
+        if (!initialized || !buf || lba >= sectorCount || !waitNotBusy()) return false;
+        irqFired = false;
+        if (lba >= 0x10000000u) {
+            if (!lba48Supported) return false;
+            setupLBA48(static_cast<uint64_t>(lba), 0x34); // WRITE SECTORS EXT
+        } else {
+            setupLBA(lba, 0x30);
+        }
         if (!waitNotBusy() || !waitDRQ()) return false;
         for (int i = 0; i < 256; i++) {
             uint16_t w = static_cast<uint16_t>(buf[i * 2]) |
@@ -248,12 +290,15 @@ class RTCDriver : public Driver {
     static uint8_t bcd(uint8_t v, bool isBcd) { return isBcd ? static_cast<uint8_t>((v >> 4) * 10 + (v & 0x0F)) : v; }
 
     bool readRaw(rtc_datetime_t &d) {
-        int guard = 100000;
-        while ((readReg(0x0A) & 0x80) && --guard > 0) ; // update in progress
-        if (guard <= 0) return false;
-        d.second = readReg(0x00); d.minute = readReg(0x02); d.hour = readReg(0x04);
-        d.day = readReg(0x07); d.month = readReg(0x08); d.year = readReg(0x09);
-        return true;
+        for (int attempt = 0; attempt < 8; attempt++) {
+            int guard = 100000;
+            while ((readReg(0x0A) & 0x80) && --guard > 0) ; // wait UIP clear
+            if (guard <= 0) return false;
+            d.second = readReg(0x00); d.minute = readReg(0x02); d.hour = readReg(0x04);
+            d.day = readReg(0x07); d.month = readReg(0x08); d.year = readReg(0x09);
+            if (!(readReg(0x0A) & 0x80)) return true;      // verify no rollover during read
+        }
+        return false;
     }
 
 public:
