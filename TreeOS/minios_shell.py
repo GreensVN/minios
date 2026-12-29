@@ -4,12 +4,21 @@ MiniOS Enhanced System Monitor and Shell v4.4
 Công cụ giám sát và quản lý hệ thống nâng cao cho MiniOS
 """
 
+import io
+import os
 import sys
 import time
+import shlex
 import random
 import threading
+from contextlib import redirect_stdout
 from datetime import datetime
 from collections import deque
+
+try:
+    import readline
+except ImportError:
+    readline = None
 
 # ========== ANSI Colors ==========
 class Colors:
@@ -535,6 +544,14 @@ class MiniOSShell:
         self.process_manager.create_process("shell", 5, "user")
         self.process_manager.create_process("network_daemon", 7, "root")
         
+        self.history_file = os.path.expanduser("~/.minios_shell_history")
+        if readline is not None:
+            try:
+                if os.path.exists(self.history_file):
+                    readline.read_history_file(self.history_file)
+                readline.set_history_length(500)
+            except OSError:
+                pass
         self.monitor.start_monitoring()
     
     def print_banner(self):
@@ -1034,25 +1051,46 @@ Type {Colors.YELLOW}'help'{Colors.RESET} for available commands or {Colors.YELLO
         """Exit shell"""
         print(f"\n{Colors.CYAN}Shutting down shell...{Colors.RESET}")
         self.monitor.stop_monitoring()
+        if readline is not None:
+            try:
+                readline.write_history_file(self.history_file)
+            except OSError:
+                pass
         print(f"{Colors.GREEN}Goodbye!{Colors.RESET}\n")
         self.running = False
     
-    def execute_command(self, command_line):
-        """Execute command"""
-        if not command_line.strip():
+    def _run_single_stage(self, parts, stdin_text=None):
+        if not parts:
             return
-        
-        # Save to history
-        self.command_history.append(command_line)
-        
-        parts = command_line.strip().split()
-        # Expand aliases (whole first word only)
         if parts[0] in self.aliases:
-            parts = self.aliases[parts[0]].split() + parts[1:]
+            parts = shlex.split(self.aliases[parts[0]]) + parts[1:]
         cmd = parts[0].lower()
         args = parts[1:]
-        
-        # Command dispatch
+
+        # Built-in pipe filters when stdin_text is provided
+        if stdin_text is not None:
+            lines = stdin_text.splitlines()
+            if cmd == 'grep':
+                pattern = args[0] if args else ''
+                for line in lines:
+                    if pattern in line:
+                        print(line)
+                return
+            if cmd == 'wc':
+                words = sum(len(l.split()) for l in lines)
+                print(f"{len(lines):6d} {words:6d} {len(stdin_text):6d}")
+                return
+            if cmd == 'head':
+                n = int(args[0]) if args and args[0].isdigit() else 10
+                for line in lines[:n]:
+                    print(line)
+                return
+            if cmd == 'tail':
+                n = int(args[0]) if args and args[0].isdigit() else 10
+                for line in lines[-n:]:
+                    print(line)
+                return
+
         method_name = f"cmd_{cmd}"
         if hasattr(self, method_name):
             try:
@@ -1063,7 +1101,71 @@ Type {Colors.YELLOW}'help'{Colors.RESET} for available commands or {Colors.YELLO
         else:
             print(f"{Colors.RED}Unknown command: {cmd}{Colors.RESET}")
             print(f"Type {Colors.YELLOW}'help'{Colors.RESET} for available commands.")
-    
+
+    def execute_command(self, command_line):
+        """Execute command with shlex quoting, pipes (|), and redirection (> / >>)"""
+        if not command_line.strip():
+            return
+
+        # Save to history
+        self.command_history.append(command_line)
+
+        try:
+            tokens = shlex.split(command_line)
+        except ValueError as e:
+            print(f"{Colors.RED}Parse error: {e}{Colors.RESET}")
+            return
+        if not tokens:
+            return
+
+        # Handle output redirection (> or >>) at the end of the pipeline
+        redirect_mode = None
+        redirect_target = None
+        if len(tokens) >= 2 and tokens[-2] in ('>', '>>'):
+            redirect_mode = tokens[-2]
+            redirect_target = tokens[-1]
+            tokens = tokens[:-2]
+            if not tokens:
+                print(f"{Colors.RED}Syntax error: missing command before {redirect_mode}{Colors.RESET}")
+                return
+
+        # Split pipeline stages on '|'
+        stages = []
+        current = []
+        for tok in tokens:
+            if tok == '|':
+                if not current:
+                    print(f"{Colors.RED}Syntax error near unexpected token '|' {Colors.RESET}")
+                    return
+                stages.append(current)
+                current = []
+            else:
+                current.append(tok)
+        if current:
+            stages.append(current)
+
+        # Execute pipeline
+        piped_data = None
+        for idx, stage in enumerate(stages):
+            need_capture = (idx < len(stages) - 1) or (redirect_target is not None)
+            if need_capture:
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    self._run_single_stage(stage, stdin_text=piped_data)
+                piped_data = buf.getvalue()
+            else:
+                self._run_single_stage(stage, stdin_text=piped_data)
+
+        # Write redirected output into the simulated VFS
+        if redirect_target is not None:
+            content = piped_data or ''
+            if redirect_mode == '>>':
+                existing = self.fs_manager.read_file(redirect_target)
+                if existing is not None:
+                    content = existing + content
+            if not self.fs_manager.write_file(redirect_target, content):
+                print(f"{Colors.RED}Redirection failed: cannot write '{redirect_target}'{Colors.RESET}")
+
     def run(self):
         """Main shell loop"""
         self.print_banner()
