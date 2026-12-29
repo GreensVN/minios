@@ -191,13 +191,22 @@ void putchar(char c) {
 }
 void print(const char *s) { while (*s) putchar(*s++); }
 
-/* status bar (row 24) – written directly, never scrolls */
+/* status bar (row 24) – written directly, never scrolls (IRQ-safe) */
+static volatile u32 vga_status_lock = 0;
 static void status_write(int col, const char *s, u8 color) {
+    u32 f = irq_save();
+    spinlock_acquire(&vga_status_lock);
     for (; *s && col < VGA_WIDTH; col++, s++)
         vga[(VGA_HEIGHT - 1) * VGA_WIDTH + col] = vga_entry(*s, color);
+    spinlock_release(&vga_status_lock);
+    irq_restore(f);
 }
 static void status_fill(u8 color) {
+    u32 f = irq_save();
+    spinlock_acquire(&vga_status_lock);
     for (int i = 0; i < VGA_WIDTH; i++) vga[(VGA_HEIGHT - 1) * VGA_WIDTH + i] = vga_entry(' ', color);
+    spinlock_release(&vga_status_lock);
+    irq_restore(f);
 }
 
 /* ============================================================== printf ===== */
@@ -347,9 +356,18 @@ static void parse_boot_info(u32 magic, void *info) {
 struct gdt_entry { u16 limit_lo, base_lo; u8 base_mid, access, gran, base_hi; } __attribute__((packed));
 struct gdt_ptr   { u16 limit; u32 base; } __attribute__((packed));
 
-static struct gdt_entry gdt[5];
+typedef struct {
+    u32 prev_tss, esp0, ss0, esp1, ss1, esp2, ss2, cr3;
+    u32 eip, eflags, eax, ecx, edx, ebx, esp, ebp, esi, edi;
+    u32 es, cs, ss, ds, fs, gs, ldt;
+    u16 trap, iomap_base;
+} __attribute__((packed)) tss_entry_t;
+
+static struct gdt_entry gdt[6];
 static struct gdt_ptr   gdt_ptr;
+static tss_entry_t      kernel_tss;
 extern void load_gdt(struct gdt_ptr *p);
+static inline void tss_set_esp0(u32 esp0) { kernel_tss.esp0 = esp0; }
 
 static void gdt_set(int i, u32 base, u32 limit, u8 access, u8 gran) {
     gdt[i].base_lo = (u16)(base & 0xFFFFu);
@@ -360,14 +378,21 @@ static void gdt_set(int i, u32 base, u32 limit, u8 access, u8 gran) {
     gdt[i].access = access;
 }
 static void gdt_install(void) {
+    memset(&kernel_tss, 0, sizeof(kernel_tss));
+    kernel_tss.ss0 = 0x10;
+    kernel_tss.esp0 = 0x90000;
+    kernel_tss.iomap_base = sizeof(kernel_tss);
+
     gdt_set(0, 0, 0, 0, 0);
     gdt_set(1, 0, 0xFFFFF, 0x9A, 0xCF);    /* 0x08 kernel code */
     gdt_set(2, 0, 0xFFFFF, 0x92, 0xCF);    /* 0x10 kernel data */
     gdt_set(3, 0, 0xFFFFF, 0xFA, 0xCF);    /* 0x18 user code   */
     gdt_set(4, 0, 0xFFFFF, 0xF2, 0xCF);    /* 0x20 user data   */
+    gdt_set(5, (u32)&kernel_tss, sizeof(kernel_tss) - 1, 0x89, 0x00); /* 0x28 TSS */
     gdt_ptr.limit = sizeof(gdt) - 1;
     gdt_ptr.base = (u32)&gdt;
     load_gdt(&gdt_ptr);
+    __asm__ volatile("ltr %%ax" : : "a"((u16)0x28));
 }
 
 /* ================================================================= IDT ===== */
@@ -482,9 +507,14 @@ static char kb_getc(void) {
         irq_restore(f);
     }
 }
-#define KEY_UP   0x11
-#define KEY_DOWN 0x12
-#define KEY_F1   0x13
+#define KEY_UP    0x11
+#define KEY_DOWN  0x12
+#define KEY_F1    0x13
+#define KEY_LEFT  0x14
+#define KEY_RIGHT 0x15
+#define KEY_HOME  0x16
+#define KEY_END   0x17
+#define KEY_DEL   0x18
 
 static void keyboard_irq(void) {
     u8 sc = inb(0x60);
@@ -494,6 +524,11 @@ static void keyboard_irq(void) {
         if (!(sc & 0x80)) {
             if (sc == 0x48) kb_push(KEY_UP);
             else if (sc == 0x50) kb_push(KEY_DOWN);
+            else if (sc == 0x4B) kb_push(KEY_LEFT);
+            else if (sc == 0x4D) kb_push(KEY_RIGHT);
+            else if (sc == 0x47) kb_push(KEY_HOME);
+            else if (sc == 0x4F) kb_push(KEY_END);
+            else if (sc == 0x53) kb_push(KEY_DEL);
         }
         return;
     }
@@ -638,36 +673,46 @@ void *krealloc(void *ptr, size_t size) {
     return n;
 }
 static u32 heap_free_bytes(void) {
+    u32 f = irq_save(); spinlock_acquire(&heap_lock);
     u32 t = 0;
     for (block_t *b = heap_head; b; b = b->next) if (!b->used) t += b->size;
+    spinlock_release(&heap_lock); irq_restore(f);
     return t;
 }
 static bool heap_check(void) {
+    u32 f = irq_save(); spinlock_acquire(&heap_lock);
+    bool ok = true;
     for (block_t *b = heap_head; b; b = b->next) {
-        if (b->magic != BLOCK_MAGIC) return false;
-        if (b->next && b->next->prev != b) return false;
+        if (b->magic != BLOCK_MAGIC || (b->next && b->next->prev != b)) {
+            ok = false;
+            break;
+        }
     }
-    return true;
+    spinlock_release(&heap_lock); irq_restore(f);
+    return ok;
 }
 
 /* ===================================================== frame allocator ==== */
 static u32 *frame_bitmap = NULL;
-static u32 frame_base = 0, frame_count = 0, frames_used = 0;
+static u32 frame_base = 0, frame_count = 0, frames_used = 0, frame_hint = 0;
 static volatile u32 frame_lock = 0;
 
 static void frames_init(u32 start, u32 end) {
     frame_base = (start + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u);
     frame_count = end > frame_base ? (end - frame_base) / PAGE_SIZE : 0;
+    frame_hint = 0;
     u32 words = (frame_count + 31u) / 32u;
     frame_bitmap = kcalloc(words ? words : 1u, sizeof(u32));
     if (!frame_bitmap) frame_count = 0;
 }
 static u32 alloc_frame(void) {
     u32 f = irq_save(); spinlock_acquire(&frame_lock);
-    for (u32 i = 0; i < frame_count; i++) {
+    for (u32 step = 0; step < frame_count; step++) {
+        u32 i = (frame_hint + step) % frame_count;
         if (!(frame_bitmap[i / 32u] & (1u << (i % 32u)))) {
             frame_bitmap[i / 32u] |= 1u << (i % 32u);
             frames_used++;
+            frame_hint = (i + 1u) % frame_count;
             u32 addr = frame_base + i * PAGE_SIZE;
             spinlock_release(&frame_lock); irq_restore(f);
             return addr;
@@ -683,8 +728,55 @@ static void free_frame(u32 addr) {
     if (i < frame_count && (frame_bitmap[i / 32u] & (1u << (i % 32u)))) {
         frame_bitmap[i / 32u] &= ~(1u << (i % 32u));
         frames_used--;
+        if (i < frame_hint) frame_hint = i;
     }
     spinlock_release(&frame_lock); irq_restore(f);
+}
+
+/* ======================================================== 4 KiB paging ==== */
+#define PAGE_PRESENT 0x001u
+#define PAGE_RW      0x002u
+#define PAGE_USER    0x004u
+
+static u32 page_directory[1024] __attribute__((aligned(4096)));
+static u32 first_page_tables[4][1024] __attribute__((aligned(4096))); /* 16 MiB identity map */
+static bool paging_enabled = false;
+
+static bool map_page(u32 virt, u32 phys, u32 flags) {
+    u32 pd_idx = virt >> 22;
+    u32 pt_idx = (virt >> 12) & 0x3FFu;
+    u32 *pt = NULL;
+    if (page_directory[pd_idx] & PAGE_PRESENT) {
+        pt = (u32 *)(page_directory[pd_idx] & ~0xFFFu);
+    } else {
+        u32 pt_phys = alloc_frame();
+        if (!pt_phys) return false;
+        pt = (u32 *)pt_phys;
+        memset(pt, 0, PAGE_SIZE);
+        page_directory[pd_idx] = pt_phys | PAGE_PRESENT | PAGE_RW | (flags & PAGE_USER);
+    }
+    pt[pt_idx] = (phys & ~0xFFFu) | (flags & 0xFFFu) | PAGE_PRESENT;
+    if (paging_enabled) {
+        __asm__ volatile("invlpg (%0)" : : "r"(virt) : "memory");
+    }
+    return true;
+}
+
+static void paging_init(void) {
+    memset(page_directory, 0, sizeof(page_directory));
+    for (u32 t = 0; t < 4; t++) {
+        for (u32 i = 0; i < 1024; i++) {
+            u32 phys = (t * 1024u + i) * PAGE_SIZE;
+            first_page_tables[t][i] = phys | PAGE_PRESENT | PAGE_RW;
+        }
+        page_directory[t] = ((u32)&first_page_tables[t][0]) | PAGE_PRESENT | PAGE_RW;
+    }
+    __asm__ volatile("mov %0, %%cr3" : : "r"(page_directory) : "memory");
+    u32 cr0;
+    __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
+    cr0 |= 0x80000000u; /* CR0.PG */
+    __asm__ volatile("mov %0, %%cr0" : : "r"(cr0) : "memory");
+    paging_enabled = true;
 }
 
 /* ============================================================== tasking ==== */
@@ -800,6 +892,7 @@ static void schedule(void) {
     next->switches++;
     context_switches++;
     current = next;
+    if (next->stack) tss_set_esp0((u32)(next->stack + TASK_STACK_SIZE));
     switch_context(&prev->ctx, &next->ctx);
 }
 static void yield(void) __attribute__((unused));
@@ -842,19 +935,30 @@ static void status_task(void) {
 }
 
 /* ============================================================= syscalls ==== */
+static bool ptr_in_bounds(u32 addr, u32 len) {
+    if (!addr || len == 0) return false;
+    if (addr + len < addr) return false; /* u32 overflow */
+    u32 limit = boot.phys_top ? boot.phys_top : 0x01000000u;
+    if (addr < 0x00001000u || (addr + len) > limit) return false;
+    return true;
+}
+
 u32 syscall_handler(interrupt_frame_t *f) {
     u32 num = f->eax, a1 = f->ebx, a2 = f->ecx, a3 = f->edx;
     u32 ret = (u32)-1;
     switch (num) {
     case SYSCALL_WRITE:
-        if (a1 == 1 || a1 == 2) {
+        if ((a1 == 1 || a1 == 2) && a3 <= 4096u && ptr_in_bounds(a2, a3)) {
             const char *s = (const char *)a2;
             for (u32 i = 0; i < a3; i++) putchar(s[i]);
             ret = a3;
         }
         break;
     case SYSCALL_READ:
-        if (a1 == 0 && a3) { ((char *)a2)[0] = kb_getc(); ret = 1; }
+        if (a1 == 0 && a3 > 0 && ptr_in_bounds(a2, a3)) {
+            ((char *)a2)[0] = kb_getc();
+            ret = 1;
+        }
         break;
     case SYSCALL_GETPID: ret = current ? current->pid : 0; break;
     case SYSCALL_YIELD:  yield(); ret = 0; break;
@@ -967,8 +1071,10 @@ static void cmd_help(void) {
           "  drivers           driver list          date       CMOS clock\n"
           "  sysinfo           system overview      bench      heap + memcpy benchmark\n"
           "  beep [hz] [ms]    PC speaker tone      disk [lba] read a disk sector\n"
-          "  reboot            reset the machine    halt       stop the CPU\n"
-          "  (Tip: press Tab to autocomplete commands, Up/Down for history)\n");
+          "  ls / df           RAMFS list & usage   cat <file> read RAMFS file\n"
+          "  write <f> <txt>   write RAMFS file     cp <s> <d> copy RAMFS file\n"
+          "  rm <file>         delete RAMFS file    reboot / halt  power control\n"
+          "  (Tip: Tab autocomplete, Up/Down history, Left/Right/Home/End/Del edit)\n");
 }
 static void cmd_mem(void) {
     printf("Loader   : %s\n", boot.loader);
@@ -994,6 +1100,8 @@ static void cmd_mem(void) {
     printf("           %u allocs, %u frees, integrity %s\n", heap_stats.allocs, heap_stats.frees,
            heap_check() ? "OK" : "BROKEN");
     printf("Frames   : %u x 4 KiB from 0x%08x, %u used\n", frame_count, frame_base, frames_used);
+    printf("Paging   : %s (CR3=0x%08x, 16 MiB identity map)\n",
+           paging_enabled ? "enabled" : "disabled", get_cr3());
 }
 static void cmd_ps(void) {
     struct { u32 pid, cpu_ticks, switches; task_state_t state; char name[24]; } snap[MAX_TASKS];
@@ -1139,7 +1247,7 @@ static void reboot(void) {
     for (;;) halt();
 }
 
-#define SHELL_HIST_MAX 8
+#define SHELL_HIST_MAX 32
 static char shell_hist[SHELL_HIST_MAX][SHELL_LINE_MAX];
 static u32  shell_hist_count = 0;
 
@@ -1247,7 +1355,13 @@ static int calc_factor(calc_ctx_t *c) {
                 c->p++;
             }
         } else {
-            while (*c->p >= '0' && *c->p <= '9') { v = v * 10 + (*c->p - '0'); c->p++; }
+            while (*c->p >= '0' && *c->p <= '9') {
+                int tmp = 0;
+                if (__builtin_mul_overflow(v, 10, &tmp) || __builtin_add_overflow(tmp, (*c->p - '0'), &v)) {
+                    c->err = true; c->msg = "integer overflow"; return 0;
+                }
+                c->p++;
+            }
         }
         return v;
     }
@@ -1271,8 +1385,11 @@ static int calc_term(calc_ctx_t *c) {
         if ((op == '/' || op == '%') && left == (-2147483647 - 1) && right == -1) {
             c->err = true; c->msg = "integer overflow"; return 0;
         }
-        if (op == '*') left *= right;
-        else if (op == '/') left /= right;
+        if (op == '*') {
+            if (__builtin_mul_overflow(left, right, &left)) {
+                c->err = true; c->msg = "integer overflow"; return 0;
+            }
+        } else if (op == '/') left /= right;
         else left %= right;
     }
     return left;
@@ -1287,8 +1404,15 @@ static int calc_expr(calc_ctx_t *c) {
         c->p++;
         int right = calc_term(c);
         if (c->err) return 0;
-        if (op == '+') left += right;
-        else left -= right;
+        if (op == '+') {
+            if (__builtin_add_overflow(left, right, &left)) {
+                c->err = true; c->msg = "integer overflow"; return 0;
+            }
+        } else {
+            if (__builtin_sub_overflow(left, right, &left)) {
+                c->err = true; c->msg = "integer overflow"; return 0;
+            }
+        }
     }
     return left;
 }
@@ -1357,12 +1481,135 @@ static void cmd_beep(const char *arg) {
     printf("beep %u Hz (%u ms)\n", freq, ms);
 }
 
+/* ===================================================== in-kernel RAMFS ==== */
+#define RAMFS_MAX_FILES 16
+#define RAMFS_NAME_MAX  24
+#define RAMFS_DATA_MAX  256
+
+typedef struct {
+    bool used;
+    char name[RAMFS_NAME_MAX];
+    char data[RAMFS_DATA_MAX];
+    u32  size;
+} ramfs_file_t;
+
+static ramfs_file_t ramfs[RAMFS_MAX_FILES];
+
+static void ramfs_write_internal(const char *name, const char *content) {
+    if (!name || !*name) return;
+    int slot = -1;
+    for (int i = 0; i < RAMFS_MAX_FILES; i++) {
+        if (ramfs[i].used && !strcmp(ramfs[i].name, name)) { slot = i; break; }
+        if (!ramfs[i].used && slot < 0) slot = i;
+    }
+    if (slot < 0) { print("ramfs: full\n"); return; }
+    ramfs[slot].used = true;
+    strncpy(ramfs[slot].name, name, RAMFS_NAME_MAX - 1);
+    ramfs[slot].name[RAMFS_NAME_MAX - 1] = 0;
+    u32 n = (u32)strlen(content);
+    if (n >= RAMFS_DATA_MAX) n = RAMFS_DATA_MAX - 1;
+    memcpy(ramfs[slot].data, content, n);
+    ramfs[slot].data[n] = 0;
+    ramfs[slot].size = n;
+}
+
+static void ramfs_init(void) {
+    memset(ramfs, 0, sizeof(ramfs));
+    ramfs_write_internal("README.txt", "MiniOS TreeOS v" KERNEL_VERSION " in-kernel RAMFS\nCommands: ls, cat, write, rm\n");
+    ramfs_write_internal("VERSION", "MiniOS " KERNEL_VERSION " (TSS + 4KiB Paging + RAMFS)\n");
+}
+
+static void cmd_ls(void) {
+    int count = 0;
+    for (int i = 0; i < RAMFS_MAX_FILES; i++) {
+        if (ramfs[i].used) {
+            printf("  %-20s %4u B\n", ramfs[i].name, ramfs[i].size);
+            count++;
+        }
+    }
+    if (!count) print("  (empty)\n");
+}
+
+static void cmd_cat(const char *name) {
+    if (!*name) { print("usage: cat <file>\n"); return; }
+    for (int i = 0; i < RAMFS_MAX_FILES; i++) {
+        if (ramfs[i].used && !strcmp(ramfs[i].name, name)) {
+            print(ramfs[i].data);
+            if (ramfs[i].size == 0 || ramfs[i].data[ramfs[i].size - 1] != '\n') putchar('\n');
+            return;
+        }
+    }
+    printf("cat: '%s': no such file\n", name);
+}
+
+static void cmd_write(const char *arg) {
+    if (!*arg) { print("usage: write <file> <text>\n"); return; }
+    char name[RAMFS_NAME_MAX];
+    u32 i = 0;
+    while (arg[i] && arg[i] != ' ' && i < RAMFS_NAME_MAX - 1) { name[i] = arg[i]; i++; }
+    name[i] = 0;
+    const char *text = arg + i;
+    while (*text == ' ') text++;
+    ramfs_write_internal(name, text);
+    printf("wrote %u bytes to %s\n", (u32)strlen(text), name);
+}
+
+static void cmd_rm(const char *name) {
+    if (!*name) { print("usage: rm <file>\n"); return; }
+    for (int i = 0; i < RAMFS_MAX_FILES; i++) {
+        if (ramfs[i].used && !strcmp(ramfs[i].name, name)) {
+            ramfs[i].used = false;
+            printf("removed %s\n", name);
+            return;
+        }
+    }
+    printf("rm: '%s': no such file\n", name);
+}
+
+static void cmd_cp(const char *arg) {
+    char src[RAMFS_NAME_MAX], dst[RAMFS_NAME_MAX];
+    int si = 0, di = 0;
+    while (*arg == ' ') arg++;
+    while (*arg && *arg != ' ' && si < RAMFS_NAME_MAX - 1) src[si++] = *arg++;
+    src[si] = 0;
+    while (*arg == ' ') arg++;
+    while (*arg && *arg != ' ' && di < RAMFS_NAME_MAX - 1) dst[di++] = *arg++;
+    dst[di] = 0;
+    if (!si || !di) { print("usage: cp <src> <dst>\n"); return; }
+    int sidx = -1, didx = -1, free_idx = -1;
+    for (int i = 0; i < RAMFS_MAX_FILES; i++) {
+        if (ramfs[i].used && !strcmp(ramfs[i].name, src)) sidx = i;
+        if (ramfs[i].used && !strcmp(ramfs[i].name, dst)) didx = i;
+        if (!ramfs[i].used && free_idx < 0) free_idx = i;
+    }
+    if (sidx < 0) { printf("cp: '%s': no such file\n", src); return; }
+    int target = (didx >= 0) ? didx : free_idx;
+    if (target < 0) { print("ramfs: full\n"); return; }
+    if (target == sidx) { printf("copied %s -> %s\n", src, dst); return; }
+    ramfs[target].used = true;
+    strncpy(ramfs[target].name, dst, RAMFS_NAME_MAX - 1);
+    ramfs[target].name[RAMFS_NAME_MAX - 1] = 0;
+    ramfs[target].size = ramfs[sidx].size;
+    memcpy(ramfs[target].data, ramfs[sidx].data, ramfs[sidx].size);
+    ramfs[target].data[ramfs[target].size] = 0;
+    printf("copied %s -> %s (%u bytes)\n", src, dst, ramfs[target].size);
+}
+
+static void cmd_df(void) {
+    u32 files = 0, bytes = 0;
+    for (int i = 0; i < RAMFS_MAX_FILES; i++) {
+        if (ramfs[i].used) { files++; bytes += ramfs[i].size; }
+    }
+    u32 cap = (u32)(RAMFS_MAX_FILES * (RAMFS_DATA_MAX - 1));
+    printf("RAMFS    : %u/%u files, %u/%u bytes used\n", files, (u32)RAMFS_MAX_FILES, bytes, cap);
+}
+
 static const char *const shell_cmds[] = {
     "help", "clear", "mem", "meminfo", "ps", "cpuinfo", "uptime", "ticks",
     "version", "uname", "history", "echo", "color", "calc", "hexdump",
     "alloc", "heaptest", "spawn", "kill", "syscall", "sleep", "bp",
     "crash", "ud", "drivers", "date", "sysinfo", "bench", "beep",
-    "disk", "reboot", "halt"
+    "disk", "ls", "cat", "write", "cp", "rm", "df", "reboot", "halt"
 };
 
 static void shell_execute(char *line) {
@@ -1417,11 +1664,27 @@ static void shell_execute(char *line) {
     else if (!strcmp(line, "bench")) cmd_bench();
     else if (!strcmp(line, "beep")) cmd_beep(arg);
     else if (!strcmp(line, "disk")) cmd_disk(arg);
+    else if (!strcmp(line, "ls")) cmd_ls();
+    else if (!strcmp(line, "cat")) cmd_cat(arg);
+    else if (!strcmp(line, "write")) cmd_write(arg);
+    else if (!strcmp(line, "cp")) cmd_cp(arg);
+    else if (!strcmp(line, "rm")) cmd_rm(arg);
+    else if (!strcmp(line, "df")) cmd_df();
     else if (!strcmp(line, "reboot")) reboot();
     else if (!strcmp(line, "halt")) { print("halted.\n"); disable_interrupts(); for (;;) halt(); }
     else printf("unknown command '%s' (try 'help')\n", line);
 }
-static void shell_replace_line(char *line, u32 *len, const char *src) {
+static void shell_redraw_from(const char *line, u32 len, u32 pos, u32 prev_len) {
+    for (u32 i = pos; i < len; i++) putchar(line[i]);
+    if (prev_len > len) {
+        for (u32 i = len; i < prev_len; i++) putchar(' ');
+        for (u32 i = len; i < prev_len; i++) { if (cur_x > 0) { cur_x--; update_cursor(); } }
+    }
+    for (u32 i = len; i > pos; i--) { if (cur_x > 0) { cur_x--; update_cursor(); } }
+}
+
+static void shell_replace_line(char *line, u32 *len, u32 *pos, const char *src) {
+    while (*pos < *len) { (*pos)++; if (cur_x + 1 < VGA_WIDTH) { cur_x++; update_cursor(); } }
     while (*len) { (*len)--; putchar('\b'); }
     while (src[*len] && *len < SHELL_LINE_MAX - 1) {
         line[*len] = src[*len];
@@ -1429,11 +1692,12 @@ static void shell_replace_line(char *line, u32 *len, const char *src) {
         (*len)++;
     }
     line[*len] = 0;
+    *pos = *len;
 }
 
 static void shell_run(void) {
     char line[SHELL_LINE_MAX];
-    u32 len = 0;
+    u32 len = 0, pos = 0;
     int hist_pos = -1;
     shell_prompt();
     for (;;) {
@@ -1449,10 +1713,34 @@ static void shell_run(void) {
             }
             hist_pos = -1;
             shell_execute(line);
-            len = 0;
+            len = 0; pos = 0;
             shell_prompt();
         } else if (c == '\b') {
-            if (len) { len--; putchar('\b'); }
+            if (pos > 0) {
+                u32 prev_len = len;
+                pos--;
+                for (u32 i = pos; i + 1 < len; i++) line[i] = line[i + 1];
+                len--;
+                line[len] = 0;
+                if (cur_x > 0) { cur_x--; update_cursor(); }
+                shell_redraw_from(line, len, pos, prev_len);
+            }
+        } else if (c == KEY_DEL) {
+            if (pos < len) {
+                u32 prev_len = len;
+                for (u32 i = pos; i + 1 < len; i++) line[i] = line[i + 1];
+                len--;
+                line[len] = 0;
+                shell_redraw_from(line, len, pos, prev_len);
+            }
+        } else if (c == KEY_LEFT) {
+            if (pos > 0) { pos--; if (cur_x > 0) { cur_x--; update_cursor(); } }
+        } else if (c == KEY_RIGHT) {
+            if (pos < len) { pos++; if (cur_x + 1 < VGA_WIDTH) { cur_x++; update_cursor(); } }
+        } else if (c == KEY_HOME) {
+            while (pos > 0) { pos--; if (cur_x > 0) { cur_x--; update_cursor(); } }
+        } else if (c == KEY_END) {
+            while (pos < len) { pos++; if (cur_x + 1 < VGA_WIDTH) { cur_x++; update_cursor(); } }
         } else if (c == '\t') {
             line[len] = 0;
             if (len > 0 && !strchr(line, ' ')) {
@@ -1461,7 +1749,7 @@ static void shell_run(void) {
                     if (!strncmp(shell_cmds[i], line, len)) { matches++; last = i; }
                 }
                 if (matches == 1 && last >= 0) {
-                    shell_replace_line(line, &len, shell_cmds[last]);
+                    shell_replace_line(line, &len, &pos, shell_cmds[last]);
                 } else if (matches > 1) {
                     putchar('\n');
                     for (int i = 0; i < (int)(sizeof(shell_cmds) / sizeof(shell_cmds[0])); i++)
@@ -1469,36 +1757,43 @@ static void shell_run(void) {
                     putchar('\n');
                     shell_prompt();
                     print(line);
+                    pos = len;
                 }
             }
         } else if (c == 12) {                         /* Ctrl-L */
-            clear_screen(); len = 0; hist_pos = -1; shell_prompt();
+            clear_screen(); len = 0; pos = 0; hist_pos = -1; shell_prompt();
         } else if (c == 3) {                          /* Ctrl-C */
-            print("^C\n"); len = 0; hist_pos = -1; shell_prompt();
+            print("^C\n"); len = 0; pos = 0; hist_pos = -1; shell_prompt();
         } else if (c == KEY_F1) {                     /* F1: help */
             print("help\n");
             cmd_help();
-            len = 0; hist_pos = -1;
+            len = 0; pos = 0; hist_pos = -1;
             shell_prompt();
         } else if (c == KEY_UP) {
             u32 avail = shell_hist_count < SHELL_HIST_MAX ? shell_hist_count : SHELL_HIST_MAX;
             if (avail > 0 && hist_pos + 1 < (int)avail) {
                 hist_pos++;
                 u32 idx = (shell_hist_count - 1 - (u32)hist_pos) % SHELL_HIST_MAX;
-                shell_replace_line(line, &len, shell_hist[idx]);
+                shell_replace_line(line, &len, &pos, shell_hist[idx]);
             }
         } else if (c == KEY_DOWN) {
             if (hist_pos > 0) {
                 hist_pos--;
                 u32 idx = (shell_hist_count - 1 - (u32)hist_pos) % SHELL_HIST_MAX;
-                shell_replace_line(line, &len, shell_hist[idx]);
+                shell_replace_line(line, &len, &pos, shell_hist[idx]);
             } else if (hist_pos == 0) {
                 hist_pos = -1;
-                shell_replace_line(line, &len, "");
+                shell_replace_line(line, &len, &pos, "");
             }
         } else if (c >= 32 && c < 127 && len < SHELL_LINE_MAX - 1) {
-            line[len++] = c;
-            putchar(c);
+            u32 prev_len = len;
+            for (u32 i = len; i > pos; i--) line[i] = line[i - 1];
+            line[pos] = c;
+            len++;
+            line[len] = 0;
+            shell_redraw_from(line, len, pos, prev_len);
+            pos++;
+            if (cur_x + 1 < VGA_WIDTH) { cur_x++; update_cursor(); }
         }
     }
 }
@@ -1544,7 +1839,7 @@ void kernel_main(u32 magic, void *info) {
     LOG("KRNL", "0x%08x - 0x%08x (%u KiB)\n", (u32)_kernel_start, (u32)_kernel_end,
         ((u32)_kernel_end - (u32)_kernel_start) >> 10);
 
-    gdt_install();      OK("GDT loaded (5 entries)\n");
+    gdt_install();      OK("GDT + TSS loaded (6 entries, LTR 0x28)\n");
     idt_install();      OK("IDT loaded (32 exceptions, 16 IRQs, INT 0x80)\n");
     pic_remap();        OK("PIC remapped to vectors 32-47\n");
     pit_init(PIT_HZ);   OK("PIT at %u Hz\n", PIT_HZ);
@@ -1560,7 +1855,10 @@ void kernel_main(u32 magic, void *info) {
     heap_init(hs, hs + hsize);
     OK("heap 0x%08x - 0x%08x (%u KiB)\n", heap_start, heap_end, hsize >> 10);
     frames_init(heap_end, boot.phys_top);
-    OK("frame allocator: %u x 4 KiB frames (%u MiB)\n", frame_count, (frame_count * PAGE_SIZE) >> 20);
+    OK("frame allocator: %u x 4 KiB frames (%u MiB, next-fit)\n", frame_count, (frame_count * PAGE_SIZE) >> 20);
+    paging_init();      OK("4 KiB paging enabled (16 MiB identity map)\n");
+    ramfs_init();       OK("in-kernel RAMFS mounted\n");
+    (void)map_page;
 
     if (driver_manager_init_rtc()) { rtc_datetime_t d; if (driver_rtc_read(&d))
         OK("RTC: %04u-%02u-%02u %02u:%02u:%02u\n", d.year, d.month, d.day, d.hour, d.minute, d.second); }
