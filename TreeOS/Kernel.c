@@ -1,5 +1,5 @@
 /* =============================================================================
- *  Kernel.c - MiniOS v4.2 kernel
+ *  Kernel.c - MiniOS v4.3 kernel
  *
  *  Build (see Makefile):
  *    gcc -m32 -c Kernel.c -o kernel.o -ffreestanding -fno-pie -O2 -Wall -Wextra
@@ -19,7 +19,7 @@
 #include "kernel.h"
 #include "driver_manager.h"
 
-#define KERNEL_VERSION "4.2.0"
+#define KERNEL_VERSION "4.3.0"
 
 /* ------------------------------------------------------------------ VGA -- */
 #define VGA_MEMORY   ((volatile u16 *)0xB8000)
@@ -938,7 +938,9 @@ static void cmd_help(void) {
           "  help              this text            clear      clear the screen\n"
           "  mem               memory map + heap    ps         task list\n"
           "  uptime            time since boot      cpuinfo    CPU information\n"
-          "  echo <text>       print text           color <n>  text colour 0-15\n"
+          "  version / uname   kernel version       history    command history\n"
+          "  echo <text>       print text           color <fg> [bg]  colours 0-15\n"
+          "  calc <expr>       integer calculator   hexdump <addr> [len] dump RAM\n"
           "  alloc <bytes>     heap test            heaptest   allocator self-test\n"
           "  spawn [n]         start demo threads   kill <pid> stop a thread\n"
           "  syscall           INT 0x80 demo        sleep <ms> sleep current task\n"
@@ -1047,7 +1049,7 @@ static void cmd_spawn(int n) {
     }
 }
 static void cmd_kill(u32 pid) {
-    if (pid == 0) { print("cannot kill the kernel task\n"); return; }
+    if (pid == 0 || (current && pid == current->pid)) { print("cannot kill the kernel or current task\n"); return; }
     u32 f = irq_save();
     task_t *t = current->next;
     bool found = false;
@@ -1095,10 +1097,177 @@ static void cmd_disk(const char *arg) {
 static void reboot(void) {
     disable_interrupts();
     u8 t = 0x02;
-    while (t & 0x02) t = inb(0x64);
+    for (u32 guard = 0; guard < 100000 && (t & 0x02); guard++) t = inb(0x64);
     outb(0x64, 0xFE);                    /* keyboard-controller reset */
+    /* Fallback: load a null IDT and trigger a triple fault */
+    struct { u16 limit; u32 base; } __attribute__((packed)) null_idtr = { 0, 0 };
+    __asm__ volatile("lidt %0; int3" : : "m"(null_idtr));
     for (;;) halt();
 }
+
+#define SHELL_HIST_MAX 8
+static char shell_hist[SHELL_HIST_MAX][SHELL_LINE_MAX];
+static u32  shell_hist_count = 0;
+
+static void cmd_history(void) {
+    u32 avail = shell_hist_count < SHELL_HIST_MAX ? shell_hist_count : SHELL_HIST_MAX;
+    if (!avail) { print("(history empty)\n"); return; }
+    u32 start = shell_hist_count - avail;
+    for (u32 i = 0; i < avail; i++) {
+        u32 idx = (start + i) % SHELL_HIST_MAX;
+        printf("  %2u  %s\n", start + i + 1, shell_hist[idx]);
+    }
+}
+
+static bool parse_u32_auto(const char *s, u32 *out) {
+    while (*s == ' ') s++;
+    if (!*s) return false;
+    u32 base = 10, val = 0;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { base = 16; s += 2; }
+    if (!*s) return false;
+    bool any = false;
+    while (*s && *s != ' ') {
+        u32 d;
+        if (*s >= '0' && *s <= '9') d = (u32)(*s - '0');
+        else if (base == 16 && *s >= 'a' && *s <= 'f') d = (u32)(*s - 'a' + 10);
+        else if (base == 16 && *s >= 'A' && *s <= 'F') d = (u32)(*s - 'A' + 10);
+        else return false;
+        val = val * base + d;
+        any = true;
+        s++;
+    }
+    if (!any) return false;
+    *out = val;
+    return true;
+}
+
+static void cmd_hexdump(const char *arg) {
+    if (!*arg) { print("usage: hexdump <addr> [len]\n"); return; }
+    u32 addr = 0, len = 64;
+    if (!parse_u32_auto(arg, &addr)) { print("invalid address\n"); return; }
+    const char *sp = arg;
+    while (*sp && *sp != ' ') sp++;
+    while (*sp == ' ') sp++;
+    if (*sp) {
+        if (!parse_u32_auto(sp, &len) || len == 0) { print("invalid length\n"); return; }
+    }
+    if (len > 256) len = 256;
+    if (addr >= boot.phys_top || addr + len < addr || addr + len > boot.phys_top) {
+        printf("address out of physical RAM bounds (0x00000000 - 0x%08x)\n", boot.phys_top);
+        return;
+    }
+    const volatile u8 *p = (const volatile u8 *)addr;
+    for (u32 off = 0; off < len; off += 16) {
+        u32 row = (len - off < 16) ? (len - off) : 16;
+        printf("  %08x: ", addr + off);
+        for (u32 i = 0; i < 16; i++) {
+            if (i < row) printf("%02x ", p[off + i]);
+            else print("   ");
+        }
+        print(" ");
+        for (u32 i = 0; i < row; i++) {
+            char c = (char)p[off + i];
+            putchar((c >= 32 && c < 127) ? c : '.');
+        }
+        putchar('\n');
+    }
+}
+
+typedef struct {
+    const char *p;
+    bool err;
+    const char *msg;
+} calc_ctx_t;
+
+static void calc_skip_ws(calc_ctx_t *c) {
+    while (*c->p == ' ' || *c->p == '\t') c->p++;
+}
+
+static int calc_expr(calc_ctx_t *c);
+
+static int calc_factor(calc_ctx_t *c) {
+    calc_skip_ws(c);
+    if (*c->p == '+') { c->p++; return calc_factor(c); }
+    if (*c->p == '-') { c->p++; return -calc_factor(c); }
+    if (*c->p == '(') {
+        c->p++;
+        int v = calc_expr(c);
+        calc_skip_ws(c);
+        if (*c->p != ')') { c->err = true; c->msg = "missing ')'"; return 0; }
+        c->p++;
+        return v;
+    }
+    if (*c->p >= '0' && *c->p <= '9') {
+        int v = 0;
+        if (c->p[0] == '0' && (c->p[1] == 'x' || c->p[1] == 'X')) {
+            c->p += 2;
+            if (!((*c->p >= '0' && *c->p <= '9') || (*c->p >= 'a' && *c->p <= 'f') || (*c->p >= 'A' && *c->p <= 'F'))) {
+                c->err = true; c->msg = "invalid hex literal"; return 0;
+            }
+            while (1) {
+                if (*c->p >= '0' && *c->p <= '9') v = (v << 4) + (*c->p - '0');
+                else if (*c->p >= 'a' && *c->p <= 'f') v = (v << 4) + (*c->p - 'a' + 10);
+                else if (*c->p >= 'A' && *c->p <= 'F') v = (v << 4) + (*c->p - 'A' + 10);
+                else break;
+                c->p++;
+            }
+        } else {
+            while (*c->p >= '0' && *c->p <= '9') { v = v * 10 + (*c->p - '0'); c->p++; }
+        }
+        return v;
+    }
+    c->err = true;
+    c->msg = "unexpected token";
+    return 0;
+}
+
+static int calc_term(calc_ctx_t *c) {
+    int left = calc_factor(c);
+    while (!c->err) {
+        calc_skip_ws(c);
+        char op = *c->p;
+        if (op != '*' && op != '/' && op != '%') break;
+        c->p++;
+        int right = calc_factor(c);
+        if (c->err) return 0;
+        if ((op == '/' || op == '%') && right == 0) {
+            c->err = true; c->msg = "division by zero"; return 0;
+        }
+        if ((op == '/' || op == '%') && left == (-2147483647 - 1) && right == -1) {
+            c->err = true; c->msg = "integer overflow"; return 0;
+        }
+        if (op == '*') left *= right;
+        else if (op == '/') left /= right;
+        else left %= right;
+    }
+    return left;
+}
+
+static int calc_expr(calc_ctx_t *c) {
+    int left = calc_term(c);
+    while (!c->err) {
+        calc_skip_ws(c);
+        char op = *c->p;
+        if (op != '+' && op != '-') break;
+        c->p++;
+        int right = calc_term(c);
+        if (c->err) return 0;
+        if (op == '+') left += right;
+        else left -= right;
+    }
+    return left;
+}
+
+static void cmd_calc(const char *arg) {
+    if (!*arg) { print("usage: calc <expr>\n"); return; }
+    calc_ctx_t ctx = { arg, false, NULL };
+    int res = calc_expr(&ctx);
+    calc_skip_ws(&ctx);
+    if (!ctx.err && *ctx.p) { ctx.err = true; ctx.msg = "trailing characters"; }
+    if (ctx.err) { printf("calc error: %s\n", ctx.msg ? ctx.msg : "syntax"); return; }
+    printf("= %d (0x%x)\n", res, (u32)res);
+}
+
 static void shell_execute(char *line) {
     while (*line == ' ') line++;
     if (!*line) return;
@@ -1114,12 +1283,20 @@ static void shell_execute(char *line) {
     else if (!strcmp(line, "uptime")) { char b[9]; format_uptime(b); printf("up %s (%u ticks @ %u Hz)\n", b, ticks, PIT_HZ); }
     else if (!strcmp(line, "ticks")) printf("%u\n", ticks);
     else if (!strcmp(line, "echo")) { print(arg); putchar('\n'); }
+    else if (!strcmp(line, "version") || !strcmp(line, "uname")) {
+        printf("MiniOS v%s (i386 freestanding)\n", KERNEL_VERSION);
+    }
+    else if (!strcmp(line, "history")) cmd_history();
+    else if (!strcmp(line, "calc")) cmd_calc(arg);
+    else if (!strcmp(line, "hexdump")) cmd_hexdump(arg);
     else if (!strcmp(line, "color")) {
+        if (!*arg) { print("usage: color <fg 0-15> [bg 0-15]\n"); return; }
         int fg = atoi_simple(arg) & 15, bg = VGA_BLACK;
         const char *sp = arg;
         while (*sp && *sp != ' ') sp++;
         while (*sp == ' ') sp++;
         if (*sp) bg = atoi_simple(sp) & 15;
+        if (fg == bg) { print("fg and bg cannot be the same colour\n"); return; }
         set_color((u8)fg, (u8)bg);
         printf("colour fg=%d bg=%d\n", fg, bg);
     }
@@ -1144,10 +1321,6 @@ static void shell_execute(char *line) {
     else if (!strcmp(line, "halt")) { print("halted.\n"); disable_interrupts(); for (;;) halt(); }
     else printf("unknown command '%s' (try 'help')\n", line);
 }
-#define SHELL_HIST_MAX 8
-static char shell_hist[SHELL_HIST_MAX][SHELL_LINE_MAX];
-static u32  shell_hist_count = 0;
-
 static void shell_replace_line(char *line, u32 *len, const char *src) {
     while (*len) { (*len)--; putchar('\b'); }
     while (src[*len] && *len < SHELL_LINE_MAX - 1) {

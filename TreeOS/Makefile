@@ -1,5 +1,5 @@
 # =============================================================================
-#  Makefile - MiniOS v4.2
+#  Makefile - MiniOS v4.3
 #
 #  make            build bootloader + kernel + disk image (output/minios.img)
 #  make run        boot the image in QEMU
@@ -100,7 +100,7 @@ $(DISK_IMAGE): $(BOOT_BIN) $(KERNEL_BIN) | $(OUT)
 # ---------------------------------------------------------------- ISO --------
 $(ISO)/boot/grub/grub.cfg:
 	@mkdir -p $(dir $@)
-	@printf 'set timeout=3\nset default=0\nmenuentry "MiniOS v4.2" {\n    multiboot /boot/kernel.elf\n    boot\n}\n' > $@
+	@printf 'set timeout=3\nset default=0\nmenuentry "MiniOS v4.3" {\n    multiboot /boot/kernel.elf\n    boot\n}\n' > $@
 
 .PHONY: iso
 iso: $(ISO_IMAGE)
