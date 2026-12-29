@@ -1,5 +1,164 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, memo } from 'react';
 import { X, Minus, Square, Folder, File, Terminal, Settings, Monitor, Wifi, Battery, Volume2, Search, Grid, Calendar, Clock, Calculator, FileText, HardDrive, Cpu, Activity, Network, Users, Package } from 'lucide-react';
+
+// Unified safe arithmetic evaluator (used by both Terminal calc and Calculator app)
+const safeEvalArithmetic = (expr) => {
+  const cleaned = String(expr || '').replace(/\s+/g, '');
+  const tokens = cleaned.match(/\d*\.\d+|\d+|[+\-*/()%]/g);
+  if (!tokens || tokens.join('') !== cleaned) {
+    throw new Error('Invalid expression');
+  }
+  let pos = 0;
+  const parseExpr = () => {
+    let left = parseTerm();
+    while (tokens[pos] === '+' || tokens[pos] === '-') {
+      const op = tokens[pos++];
+      const right = parseTerm();
+      left = op === '+' ? left + right : left - right;
+    }
+    return left;
+  };
+  const parseTerm = () => {
+    let left = parseFactor();
+    while (tokens[pos] === '*' || tokens[pos] === '/' || tokens[pos] === '%') {
+      const op = tokens[pos++];
+      const right = parseFactor();
+      if ((op === '/' || op === '%') && right === 0) throw new Error('Division by zero');
+      left = op === '*' ? left * right : op === '/' ? left / right : left % right;
+    }
+    return left;
+  };
+  const parseFactor = () => {
+    if (tokens[pos] === '+') { pos++; return parseFactor(); }
+    if (tokens[pos] === '-') { pos++; return -parseFactor(); }
+    if (tokens[pos] === '(') {
+      pos++;
+      const val = parseExpr();
+      if (tokens[pos++] !== ')') throw new Error('Unmatched parenthesis');
+      return val;
+    }
+    const num = Number(tokens[pos++]);
+    if (!Number.isFinite(num)) throw new Error('Invalid number');
+    return num;
+  };
+  const result = parseExpr();
+  if (pos !== tokens.length || !Number.isFinite(result)) {
+    throw new Error('Invalid expression');
+  }
+  return result;
+};
+
+const APP_CATALOG = [
+  { type: 'files', title: 'File Manager', label: 'Files', icon: Folder, color: 'text-cyan-400' },
+  { type: 'terminal', title: 'Terminal', label: 'Terminal', icon: Terminal, color: 'text-green-400' },
+  { type: 'editor', title: 'Text Editor', label: 'Editor', icon: FileText, color: 'text-blue-400' },
+  { type: 'calculator', title: 'Calculator', label: 'Calculator', icon: Calculator, color: 'text-orange-400' },
+  { type: 'sysmonitor', title: 'System Monitor', label: 'Monitor', icon: Activity, color: 'text-green-400' },
+  { type: 'processes', title: 'Process Manager', label: 'Processes', icon: Cpu, color: 'text-red-400' },
+  { type: 'network', title: 'Network', label: 'Network', icon: Network, color: 'text-blue-400' },
+  { type: 'settings', title: 'Settings', label: 'Settings', icon: Settings, color: 'text-yellow-400' },
+  { type: 'about', title: 'About MiniOS', label: 'About', icon: Monitor, color: 'text-purple-400' },
+];
+
+const DesktopIcon = memo(({ icon: Icon, label, onClick }) => (
+  <div
+    onDoubleClick={onClick}
+    className="flex flex-col items-center justify-center w-20 h-20 cursor-pointer hover:bg-white/10 rounded-lg transition-all group"
+  >
+    <Icon className="w-10 h-10 text-cyan-400 group-hover:scale-110 transition-transform" />
+    <span className="text-xs text-white mt-1 text-center">{label}</span>
+  </div>
+));
+
+const Window = memo(({
+  window: win,
+  isActive,
+  onFocus,
+  onMove,
+  onMinimize,
+  onMaximize,
+  onClose,
+  renderContent
+}) => {
+  const [isDragging, setIsDragging] = useState(false);
+  const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
+
+  const handleMouseDown = (e) => {
+    if (e.target.closest('.window-controls') || win.maximized) return;
+    setIsDragging(true);
+    setDragOffset({
+      x: e.clientX - win.x,
+      y: e.clientY - win.y
+    });
+    onFocus(win.id);
+  };
+
+  useEffect(() => {
+    if (!isDragging) return;
+    const handleMouseMove = (e) => {
+      onMove(win.id, Math.max(0, e.clientX - dragOffset.x), Math.max(0, e.clientY - dragOffset.y));
+    };
+    const handleMouseUp = () => {
+      setIsDragging(false);
+    };
+    document.addEventListener('mousemove', handleMouseMove);
+    document.addEventListener('mouseup', handleMouseUp);
+    return () => {
+      document.removeEventListener('mousemove', handleMouseMove);
+      document.removeEventListener('mouseup', handleMouseUp);
+    };
+  }, [isDragging, dragOffset, win.id, onMove]);
+
+  if (win.minimized) return null;
+
+  return (
+    <div
+      className={`absolute bg-gray-900 border-2 rounded-lg shadow-2xl overflow-hidden ${
+        isActive ? 'border-cyan-500 z-50' : 'border-gray-700 z-40'
+      }`}
+      style={{
+        left: win.x,
+        top: win.y,
+        width: win.width,
+        height: win.height
+      }}
+      onClick={() => onFocus(win.id)}
+    >
+      <div
+        className="bg-gradient-to-r from-gray-800 to-gray-900 px-4 py-2 flex items-center justify-between cursor-move border-b border-cyan-500/50"
+        onMouseDown={handleMouseDown}
+      >
+        <span className="text-cyan-400 font-semibold">{win.title}</span>
+        <div className="window-controls flex gap-2">
+          <button
+            onClick={() => onMinimize(win.id)}
+            className="w-6 h-6 bg-yellow-500 hover:bg-yellow-600 rounded flex items-center justify-center transition-colors"
+          >
+            <Minus size={14} className="text-gray-900" />
+          </button>
+          {win.type !== 'calculator' && (
+            <button
+              onClick={() => onMaximize(win.id)}
+              className="w-6 h-6 bg-green-500 hover:bg-green-600 rounded flex items-center justify-center transition-colors"
+            >
+              <Square size={14} className="text-gray-900" />
+            </button>
+          )}
+          <button
+            onClick={() => onClose(win.id)}
+            className="w-6 h-6 bg-red-500 hover:bg-red-600 rounded flex items-center justify-center transition-colors"
+          >
+            <X size={14} className="text-white" />
+          </button>
+        </div>
+      </div>
+
+      <div className="h-full overflow-auto bg-gray-900">
+        {renderContent(win)}
+      </div>
+    </div>
+  );
+});
 
 const MiniOSDesktop = () => {
   const [windows, setWindows] = useState([]);
@@ -19,6 +178,11 @@ const MiniOSDesktop = () => {
   const [fileSystem, setFileSystem] = useState(initFileSystem());
   const [networkDevices, setNetworkDevices] = useState(initNetwork());
   const canvasRef = useRef(null);
+  const nextWindowIdRef = useRef(1);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [startSearchQuery, setStartSearchQuery] = useState('');
+  const [theme, setTheme] = useState('Default');
+  const [resolution, setResolution] = useState('1920x1080');
 
   // Initialize filesystem
   function initFileSystem() {
@@ -122,8 +286,16 @@ const MiniOSDesktop = () => {
     
     const ctx = canvas.getContext('2d');
     const gradient = ctx.createLinearGradient(0, 0, 0, canvas.height);
-    gradient.addColorStop(0, '#1a1a2e');
-    gradient.addColorStop(1, '#0f3460');
+    if (theme === 'Light') {
+      gradient.addColorStop(0, '#dbeafe');
+      gradient.addColorStop(1, '#93c5fd');
+    } else if (theme === 'Dark') {
+      gradient.addColorStop(0, '#09090b');
+      gradient.addColorStop(1, '#18181b');
+    } else {
+      gradient.addColorStop(0, '#1a1a2e');
+      gradient.addColorStop(1, '#0f3460');
+    }
     ctx.fillStyle = gradient;
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     
@@ -141,7 +313,7 @@ const MiniOSDesktop = () => {
       ctx.lineTo(canvas.width, i);
       ctx.stroke();
     }
-  }, []);
+  }, [theme]);
 
   const createWindow = (type, title) => {
     const widthMap = {
@@ -153,7 +325,7 @@ const MiniOSDesktop = () => {
     };
     
     const newWindow = {
-      id: Date.now(),
+      id: nextWindowIdRef.current++,
       type,
       title,
       x: 100 + windows.length * 30,
@@ -242,48 +414,6 @@ const MiniOSDesktop = () => {
     if (parts.length === 0) return { parentPath: '/', name: '' };
     const name = parts.pop();
     return { parentPath: '/' + parts.join('/'), name };
-  };
-
-  const safeCalc = (expr) => {
-    const tokens = expr.match(/(\d+\.?\d*|\.\d+|[+\-*/()])/g);
-    if (!tokens || tokens.join('') !== expr.replace(/\s+/g, '')) return null;
-    let idx = 0;
-    const parseExpr = () => {
-      let left = parseTerm();
-      while (tokens[idx] === '+' || tokens[idx] === '-') {
-        const op = tokens[idx++];
-        const right = parseTerm();
-        left = op === '+' ? left + right : left - right;
-      }
-      return left;
-    };
-    const parseTerm = () => {
-      let left = parseFactor();
-      while (tokens[idx] === '*' || tokens[idx] === '/') {
-        const op = tokens[idx++];
-        const right = parseFactor();
-        if (op === '/' && right === 0) throw new Error('Division by zero');
-        left = op === '*' ? left * right : left / right;
-      }
-      return left;
-    };
-    const parseFactor = () => {
-      if (tokens[idx] === '-') { idx++; return -parseFactor(); }
-      if (tokens[idx] === '+') { idx++; return parseFactor(); }
-      if (tokens[idx] === '(') {
-        idx++;
-        const val = parseExpr();
-        if (tokens[idx] !== ')') throw new Error('Mismatched parenthesis');
-        idx++;
-        return val;
-      }
-      const num = Number(tokens[idx++]);
-      if (Number.isNaN(num)) throw new Error('Invalid number');
-      return num;
-    };
-    const result = parseExpr();
-    if (idx !== tokens.length) throw new Error('Unexpected token');
-    return result;
   };
 
   const executeCommand = (cmd) => {
@@ -438,7 +568,7 @@ const MiniOSDesktop = () => {
           return;
         }
         try {
-          const val = safeCalc(expr);
+          const val = safeEvalArithmetic(expr);
           if (val === null) output.push({ type: 'error', text: `calc: invalid expression '${expr}'` });
           else output.push({ type: 'output', text: `${expr} = ${val}` });
         } catch (err) {
@@ -532,51 +662,6 @@ const MiniOSDesktop = () => {
     setCalcDisplay(calcDisplay + val);
   };
 
-  const safeEvalArithmetic = (expr) => {
-    const tokens = expr.replace(/\s+/g, '').match(/\d*\.\d+|\d+|[+\-*/()%]/g);
-    if (!tokens || tokens.join('') !== expr.replace(/\s+/g, '')) {
-      throw new Error('Invalid expression');
-    }
-    let pos = 0;
-    const parseExpr = () => {
-      let left = parseTerm();
-      while (tokens[pos] === '+' || tokens[pos] === '-') {
-        const op = tokens[pos++];
-        const right = parseTerm();
-        left = op === '+' ? left + right : left - right;
-      }
-      return left;
-    };
-    const parseTerm = () => {
-      let left = parseFactor();
-      while (tokens[pos] === '*' || tokens[pos] === '/' || tokens[pos] === '%') {
-        const op = tokens[pos++];
-        const right = parseFactor();
-        if ((op === '/' || op === '%') && right === 0) throw new Error('Division by zero');
-        left = op === '*' ? left * right : op === '/' ? left / right : left % right;
-      }
-      return left;
-    };
-    const parseFactor = () => {
-      if (tokens[pos] === '+') { pos++; return parseFactor(); }
-      if (tokens[pos] === '-') { pos++; return -parseFactor(); }
-      if (tokens[pos] === '(') {
-        pos++;
-        const val = parseExpr();
-        if (tokens[pos++] !== ')') throw new Error('Unmatched parenthesis');
-        return val;
-      }
-      const num = Number(tokens[pos++]);
-      if (!Number.isFinite(num)) throw new Error('Invalid number');
-      return num;
-    };
-    const result = parseExpr();
-    if (pos !== tokens.length || !Number.isFinite(result)) {
-      throw new Error('Invalid expression');
-    }
-    return result;
-  };
-
   const calcEqual = () => {
     if (!calcDisplay.trim()) return;
     try {
@@ -591,97 +676,12 @@ const MiniOSDesktop = () => {
     setCalcDisplay('');
   };
 
-  const DesktopIcon = ({ icon: Icon, label, onClick }) => (
-    <div 
-      onDoubleClick={onClick}
-      className="flex flex-col items-center justify-center w-20 h-20 cursor-pointer hover:bg-white/10 rounded-lg transition-all group"
-    >
-      <Icon className="w-10 h-10 text-cyan-400 group-hover:scale-110 transition-transform" />
-      <span className="text-xs text-white mt-1 text-center">{label}</span>
-    </div>
-  );
+  const moveWindow = (id, x, y) => {
+    setWindows(prev => prev.map(w => (w.id === id ? { ...w, x, y } : w)));
+  };
 
-  const Window = ({ window: win }) => {
-    const [isDragging, setIsDragging] = useState(false);
-    const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
-
-    const handleMouseDown = (e) => {
-      if (e.target.closest('.window-controls') || win.maximized) return;
-      setIsDragging(true);
-      setDragOffset({
-        x: e.clientX - win.x,
-        y: e.clientY - win.y
-      });
-      setActiveWindow(win.id);
-    };
-
-    useEffect(() => {
-      if (!isDragging) return;
-      const handleMouseMove = (e) => {
-        setWindows(prev => prev.map(w => 
-          w.id === win.id ? {
-            ...w,
-            x: Math.max(0, e.clientX - dragOffset.x),
-            y: Math.max(0, e.clientY - dragOffset.y)
-          } : w
-        ));
-      };
-      const handleMouseUp = () => {
-        setIsDragging(false);
-      };
-      document.addEventListener('mousemove', handleMouseMove);
-      document.addEventListener('mouseup', handleMouseUp);
-      return () => {
-        document.removeEventListener('mousemove', handleMouseMove);
-        document.removeEventListener('mouseup', handleMouseUp);
-      };
-    }, [isDragging, dragOffset, win.id]);
-
-    if (win.minimized) return null;
-
-    return (
-      <div
-        className={`absolute bg-gray-900 border-2 rounded-lg shadow-2xl overflow-hidden ${
-          activeWindow === win.id ? 'border-cyan-500 z-50' : 'border-gray-700 z-40'
-        }`}
-        style={{
-          left: win.x,
-          top: win.y,
-          width: win.width,
-          height: win.height
-        }}
-        onClick={() => setActiveWindow(win.id)}
-      >
-        <div
-          className="bg-gradient-to-r from-gray-800 to-gray-900 px-4 py-2 flex items-center justify-between cursor-move border-b border-cyan-500/50"
-          onMouseDown={handleMouseDown}
-        >
-          <span className="text-cyan-400 font-semibold">{win.title}</span>
-          <div className="window-controls flex gap-2">
-            <button
-              onClick={() => minimizeWindow(win.id)}
-              className="w-6 h-6 bg-yellow-500 hover:bg-yellow-600 rounded flex items-center justify-center transition-colors"
-            >
-              <Minus size={14} className="text-gray-900" />
-            </button>
-            {win.type !== 'calculator' && (
-              <button
-                onClick={() => maximizeWindow(win.id)}
-                className="w-6 h-6 bg-green-500 hover:bg-green-600 rounded flex items-center justify-center transition-colors"
-              >
-                <Square size={14} className="text-gray-900" />
-              </button>
-            )}
-            <button
-              onClick={() => closeWindow(win.id)}
-              className="w-6 h-6 bg-red-500 hover:bg-red-600 rounded flex items-center justify-center transition-colors"
-            >
-              <X size={14} className="text-white" />
-            </button>
-          </div>
-        </div>
-
-        <div className="h-full overflow-auto bg-gray-900">
+  const renderWindowContent = (win) => (
+    <>
           {win.type === 'files' && (
             <div className="flex flex-col h-full">
               <div className="flex gap-2 p-3 bg-gray-800 border-b border-gray-700">
@@ -957,18 +957,26 @@ const MiniOSDesktop = () => {
                   <div className="space-y-2">
                     <div className="flex justify-between items-center py-2 border-b border-gray-700">
                       <span className="text-gray-300">Resolution</span>
-                      <select className="bg-gray-700 text-gray-300 px-3 py-1 rounded">
-                        <option>1920x1080</option>
-                        <option>1366x768</option>
-                        <option>1280x720</option>
+                      <select
+                        value={resolution}
+                        onChange={(e) => setResolution(e.target.value)}
+                        className="bg-gray-700 text-gray-300 px-3 py-1 rounded"
+                      >
+                        <option value="1920x1080">1920x1080</option>
+                        <option value="1366x768">1366x768</option>
+                        <option value="1280x720">1280x720</option>
                       </select>
                     </div>
                     <div className="flex justify-between items-center py-2 border-b border-gray-700">
                       <span className="text-gray-300">Theme</span>
-                      <select className="bg-gray-700 text-gray-300 px-3 py-1 rounded">
-                        <option>Default</option>
-                        <option>Dark</option>
-                        <option>Light</option>
+                      <select
+                        value={theme}
+                        onChange={(e) => setTheme(e.target.value)}
+                        className="bg-gray-700 text-gray-300 px-3 py-1 rounded"
+                      >
+                        <option value="Default">Default</option>
+                        <option value="Dark">Dark</option>
+                        <option value="Light">Light</option>
                       </select>
                     </div>
                     <div className="flex justify-between items-center py-2">
@@ -1025,10 +1033,8 @@ const MiniOSDesktop = () => {
               </p>
             </div>
           )}
-        </div>
-      </div>
-    );
-  };
+    </>
+  );
 
   if (showBootScreen) {
     return (
@@ -1053,7 +1059,7 @@ const MiniOSDesktop = () => {
   }
 
   return (
-    <div className="w-full h-screen bg-gray-900 relative overflow-hidden">
+    <div className={`w-full h-screen relative overflow-hidden ${theme === "Light" ? "bg-slate-200 text-slate-900" : theme === "Dark" ? "bg-black text-gray-100" : "bg-gray-900 text-white"}`}>
       <canvas 
         ref={canvasRef} 
         width={1920} 
@@ -1074,9 +1080,24 @@ const MiniOSDesktop = () => {
             </button>
             <div className="flex items-center gap-2 bg-gray-800 px-3 py-2 rounded-lg">
               <Search size={16} className="text-gray-400" />
-              <input 
-                type="text" 
-                placeholder="Search..."
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  if (e.target.value.trim()) setShowStartMenu(true);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && searchQuery.trim()) {
+                    const q = searchQuery.trim().toLowerCase();
+                    const match = APP_CATALOG.find(a => a.label.toLowerCase().includes(q) || a.title.toLowerCase().includes(q));
+                    if (match) {
+                      createWindow(match.type, match.title);
+                      setSearchQuery('');
+                    }
+                  }
+                }}
+                placeholder="Search apps..."
                 className="bg-transparent outline-none text-sm text-gray-300 w-40"
               />
             </div>
@@ -1158,7 +1179,17 @@ const MiniOSDesktop = () => {
           </div>
 
           {windows.map(win => (
-            <Window key={win.id} window={win} />
+            <Window
+              key={win.id}
+              window={win}
+              isActive={activeWindow === win.id}
+              onFocus={setActiveWindow}
+              onMove={moveWindow}
+              onMinimize={minimizeWindow}
+              onMaximize={maximizeWindow}
+              onClose={closeWindow}
+              renderContent={renderWindowContent}
+            />
           ))}
         </div>
 
@@ -1195,77 +1226,39 @@ const MiniOSDesktop = () => {
               <h3 className="text-cyan-400 font-bold text-lg mb-1">MiniOS v4.4</h3>
               <p className="text-gray-500 text-sm mb-3">ULTIMATE Desktop Edition</p>
               <div className="bg-gray-800 px-3 py-2 rounded-lg mb-3">
-                <input 
-                  type="text" 
+                <input
+                  type="text"
+                  value={startSearchQuery || searchQuery}
+                  onChange={(e) => {
+                    setStartSearchQuery(e.target.value);
+                    setSearchQuery(e.target.value);
+                  }}
                   placeholder="Search applications..."
                   className="bg-transparent outline-none text-sm text-gray-300 w-full"
                 />
               </div>
               <h4 className="text-cyan-400 font-semibold text-sm mb-2">Applications</h4>
               <div className="grid grid-cols-3 gap-2">
-                <button
-                  onClick={() => createWindow('files', 'File Manager')}
-                  className="flex flex-col items-center p-3 hover:bg-gray-800 rounded-lg transition-colors"
-                >
-                  <Folder className="w-8 h-8 text-cyan-400" />
-                  <span className="text-xs text-gray-300 mt-1">Files</span>
-                </button>
-                <button
-                  onClick={() => createWindow('terminal', 'Terminal')}
-                  className="flex flex-col items-center p-3 hover:bg-gray-800 rounded-lg transition-colors"
-                >
-                  <Terminal className="w-8 h-8 text-green-400" />
-                  <span className="text-xs text-gray-300 mt-1">Terminal</span>
-                </button>
-                <button
-                  onClick={() => createWindow('editor', 'Text Editor')}
-                  className="flex flex-col items-center p-3 hover:bg-gray-800 rounded-lg transition-colors"
-                >
-                  <FileText className="w-8 h-8 text-blue-400" />
-                  <span className="text-xs text-gray-300 mt-1">Editor</span>
-                </button>
-                <button
-                  onClick={() => createWindow('calculator', 'Calculator')}
-                  className="flex flex-col items-center p-3 hover:bg-gray-800 rounded-lg transition-colors"
-                >
-                  <Calculator className="w-8 h-8 text-orange-400" />
-                  <span className="text-xs text-gray-300 mt-1">Calculator</span>
-                </button>
-                <button
-                  onClick={() => createWindow('sysmonitor', 'System Monitor')}
-                  className="flex flex-col items-center p-3 hover:bg-gray-800 rounded-lg transition-colors"
-                >
-                  <Activity className="w-8 h-8 text-green-400" />
-                  <span className="text-xs text-gray-300 mt-1">Monitor</span>
-                </button>
-                <button
-                  onClick={() => createWindow('processes', 'Processes')}
-                  className="flex flex-col items-center p-3 hover:bg-gray-800 rounded-lg transition-colors"
-                >
-                  <Cpu className="w-8 h-8 text-red-400" />
-                  <span className="text-xs text-gray-300 mt-1">Processes</span>
-                </button>
-                <button
-                  onClick={() => createWindow('network', 'Network')}
-                  className="flex flex-col items-center p-3 hover:bg-gray-800 rounded-lg transition-colors"
-                >
-                  <Network className="w-8 h-8 text-blue-400" />
-                  <span className="text-xs text-gray-300 mt-1">Network</span>
-                </button>
-                <button
-                  onClick={() => createWindow('settings', 'Settings')}
-                  className="flex flex-col items-center p-3 hover:bg-gray-800 rounded-lg transition-colors"
-                >
-                  <Settings className="w-8 h-8 text-yellow-400" />
-                  <span className="text-xs text-gray-300 mt-1">Settings</span>
-                </button>
-                <button
-                  onClick={() => createWindow('about', 'About')}
-                  className="flex flex-col items-center p-3 hover:bg-gray-800 rounded-lg transition-colors"
-                >
-                  <Monitor className="w-8 h-8 text-purple-400" />
-                  <span className="text-xs text-gray-300 mt-1">About</span>
-                </button>
+                {APP_CATALOG.filter(app => {
+                  const q = (startSearchQuery || searchQuery).trim().toLowerCase();
+                  return !q || app.label.toLowerCase().includes(q) || app.title.toLowerCase().includes(q);
+                }).map(app => {
+                  const IconComp = app.icon;
+                  return (
+                    <button
+                      key={app.type}
+                      onClick={() => {
+                        createWindow(app.type, app.title);
+                        setStartSearchQuery('');
+                        setSearchQuery('');
+                      }}
+                      className="flex flex-col items-center p-3 hover:bg-gray-800 rounded-lg transition-colors"
+                    >
+                      <IconComp className={`w-8 h-8 ${app.color}`} />
+                      <span className="text-xs text-gray-300 mt-1">{app.label}</span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
             <div className="border-t border-gray-700 pt-3">
