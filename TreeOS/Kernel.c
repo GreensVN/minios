@@ -1,5 +1,5 @@
 /* =============================================================================
- *  Kernel.c - MiniOS v4.3 kernel
+ *  Kernel.c - MiniOS v4.4 kernel
  *
  *  Build (see Makefile):
  *    gcc -m32 -c Kernel.c -o kernel.o -ffreestanding -fno-pie -O2 -Wall -Wextra
@@ -19,7 +19,7 @@
 #include "kernel.h"
 #include "driver_manager.h"
 
-#define KERNEL_VERSION "4.3.0"
+#define KERNEL_VERSION "4.4.0"
 
 /* ------------------------------------------------------------------ VGA -- */
 #define VGA_MEMORY   ((volatile u16 *)0xB8000)
@@ -44,7 +44,7 @@ enum vga_color {
 #define PIT_HZ     100
 #define COM1       0x3F8
 
-#define PAGE_SIZE       4096
+#define PAGE_SIZE       4096u
 #define HEAP_MAX_SIZE   (32u * 1024 * 1024)
 #define HEAP_MIN_SIZE   (1u  * 1024 * 1024)
 #define BLOCK_MAGIC     0xB10CB10Cu
@@ -352,8 +352,11 @@ static struct gdt_ptr   gdt_ptr;
 extern void load_gdt(struct gdt_ptr *p);
 
 static void gdt_set(int i, u32 base, u32 limit, u8 access, u8 gran) {
-    gdt[i].base_lo = base & 0xFFFF; gdt[i].base_mid = (base >> 16) & 0xFF; gdt[i].base_hi = (base >> 24) & 0xFF;
-    gdt[i].limit_lo = limit & 0xFFFF; gdt[i].gran = (u8)(((limit >> 16) & 0x0F) | (gran & 0xF0));
+    gdt[i].base_lo = (u16)(base & 0xFFFFu);
+    gdt[i].base_mid = (u8)((base >> 16) & 0xFFu);
+    gdt[i].base_hi = (u8)((base >> 24) & 0xFFu);
+    gdt[i].limit_lo = (u16)(limit & 0xFFFFu);
+    gdt[i].gran = (u8)(((limit >> 16) & 0x0Fu) | (gran & 0xF0u));
     gdt[i].access = access;
 }
 static void gdt_install(void) {
@@ -382,8 +385,8 @@ extern void syscall_int(void);
 
 static void idt_set_gate(u8 n, void (*handler)(void), u8 flags) {
     u32 base = (u32)handler;
-    idt[n].base_low = base & 0xFFFF;
-    idt[n].base_high = (base >> 16) & 0xFFFF;
+    idt[n].base_low = (u16)(base & 0xFFFFu);
+    idt[n].base_high = (u16)((base >> 16) & 0xFFFFu);
     idt[n].selector = 0x08;
     idt[n].always0 = 0;
     idt[n].flags = flags;
@@ -471,9 +474,13 @@ static char kb_getc_nonblock(void) {
     return c;
 }
 static char kb_getc(void) {
-    char c;
-    while (!(c = kb_getc_nonblock())) halt();
-    return c;
+    for (;;) {
+        u32 f = irq_save();
+        char c = kb_getc_nonblock();
+        if (c) { irq_restore(f); return c; }
+        __asm__ volatile("sti; hlt");
+        irq_restore(f);
+    }
 }
 #define KEY_UP   0x11
 #define KEY_DOWN 0x12
@@ -540,19 +547,22 @@ static void heap_split(block_t *b, size_t size) {
     b->next = n; b->size = size;
 }
 void *kmalloc_aligned(size_t size, u32 align) {
-    if (!size || !heap_head) return NULL;
+    if (!size || !heap_head || size > 0xFFFF0000u) return NULL;
     if (align < 16) align = 16;
-    size = (size + 15) & ~15u;
+    if (align & (align - 1)) return NULL;                 /* alignment must be power of 2 */
+    size = (size + 15u) & ~15u;
     u32 f = irq_save(); spinlock_acquire(&heap_lock);
     for (block_t *b = heap_head; b; b = b->next) {
         if (b->used) continue;
         u32 payload = (u32)(b + 1);
-        u32 aligned = (payload + align - 1) & ~(align - 1);
+        u32 aligned = (payload + align - 1u) & ~(align - 1u);
+        if (aligned < payload) continue;                  /* wrap-around guard */
         u32 gap = aligned - payload;
-        if (gap && gap < sizeof(block_t) + 16) {          /* not enough room for a split */
+        if (gap && gap < sizeof(block_t) + 16u) {         /* not enough room for a split */
+            if (aligned > 0xFFFFFFFFu - align) continue;
             aligned += align; gap = aligned - payload;
         }
-        if (b->size < gap + size) continue;
+        if (gap + size < size || b->size < gap + size) continue;
         if (gap) {                                          /* carve leading free block */
             heap_split(b, gap - sizeof(block_t));
             b = b->next;
@@ -643,30 +653,38 @@ static bool heap_check(void) {
 /* ===================================================== frame allocator ==== */
 static u32 *frame_bitmap = NULL;
 static u32 frame_base = 0, frame_count = 0, frames_used = 0;
+static volatile u32 frame_lock = 0;
 
 static void frames_init(u32 start, u32 end) {
-    frame_base = (start + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    frame_base = (start + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u);
     frame_count = end > frame_base ? (end - frame_base) / PAGE_SIZE : 0;
-    u32 words = (frame_count + 31) / 32;
-    frame_bitmap = kcalloc(words ? words : 1, sizeof(u32));
+    u32 words = (frame_count + 31u) / 32u;
+    frame_bitmap = kcalloc(words ? words : 1u, sizeof(u32));
     if (!frame_bitmap) frame_count = 0;
 }
 static u32 alloc_frame(void) {
+    u32 f = irq_save(); spinlock_acquire(&frame_lock);
     for (u32 i = 0; i < frame_count; i++) {
-        if (!(frame_bitmap[i / 32] & (1u << (i % 32)))) {
-            frame_bitmap[i / 32] |= 1u << (i % 32);
+        if (!(frame_bitmap[i / 32u] & (1u << (i % 32u)))) {
+            frame_bitmap[i / 32u] |= 1u << (i % 32u);
             frames_used++;
-            return frame_base + i * PAGE_SIZE;
+            u32 addr = frame_base + i * PAGE_SIZE;
+            spinlock_release(&frame_lock); irq_restore(f);
+            return addr;
         }
     }
+    spinlock_release(&frame_lock); irq_restore(f);
     return 0;
 }
 static void free_frame(u32 addr) {
-    if (addr < frame_base) return;
+    if (addr < frame_base || ((addr - frame_base) & (PAGE_SIZE - 1u))) return;
     u32 i = (addr - frame_base) / PAGE_SIZE;
-    if (i >= frame_count || !(frame_bitmap[i / 32] & (1u << (i % 32)))) return;
-    frame_bitmap[i / 32] &= ~(1u << (i % 32));
-    frames_used--;
+    u32 f = irq_save(); spinlock_acquire(&frame_lock);
+    if (i < frame_count && (frame_bitmap[i / 32u] & (1u << (i % 32u)))) {
+        frame_bitmap[i / 32u] &= ~(1u << (i % 32u));
+        frames_used--;
+    }
+    spinlock_release(&frame_lock); irq_restore(f);
 }
 
 /* ============================================================== tasking ==== */
@@ -947,8 +965,10 @@ static void cmd_help(void) {
           "  ticks             timer ticks          bp         trigger breakpoint\n"
           "  crash             divide by zero       ud         invalid opcode\n"
           "  drivers           driver list          date       CMOS clock\n"
-          "  disk [lba]        read a disk sector   reboot     reset the machine\n"
-          "  halt              stop the CPU\n");
+          "  sysinfo           system overview      bench      heap + memcpy benchmark\n"
+          "  beep [hz] [ms]    PC speaker tone      disk [lba] read a disk sector\n"
+          "  reboot            reset the machine    halt       stop the CPU\n"
+          "  (Tip: press Tab to autocomplete commands, Up/Down for history)\n");
 }
 static void cmd_mem(void) {
     printf("Loader   : %s\n", boot.loader);
@@ -976,14 +996,28 @@ static void cmd_mem(void) {
     printf("Frames   : %u x 4 KiB from 0x%08x, %u used\n", frame_count, frame_base, frames_used);
 }
 static void cmd_ps(void) {
-    printf("  PID  STATE    TICKS   SWITCHES  NAME\n");
+    struct { u32 pid, cpu_ticks, switches; task_state_t state; char name[24]; } snap[MAX_TASKS];
+    int count = 0;
+    u32 f = irq_save();
     task_t *t = current;
-    for (int i = 0; i < MAX_TASKS; i++) {
-        printf("  %3u  %-8s %6u  %8u  %s\n", t->pid, state_name(t->state), t->cpu_ticks, t->switches, t->name);
+    for (int i = 0; i < MAX_TASKS && t; i++) {
+        snap[count].pid = t->pid;
+        snap[count].state = t->state;
+        snap[count].cpu_ticks = t->cpu_ticks;
+        snap[count].switches = t->switches;
+        strncpy(snap[count].name, t->name, sizeof(snap[count].name) - 1);
+        snap[count].name[sizeof(snap[count].name) - 1] = 0;
+        count++;
         t = t->next;
         if (t == current) break;
     }
-    printf("  context switches: %u, background heartbeat: %u\n", context_switches, bg_counter);
+    u32 cs = context_switches, bg = bg_counter;
+    irq_restore(f);
+    printf("  PID  STATE    TICKS   SWITCHES  NAME\n");
+    for (int i = 0; i < count; i++)
+        printf("  %3u  %-8s %6u  %8u  %s\n", snap[i].pid, state_name(snap[i].state),
+               snap[i].cpu_ticks, snap[i].switches, snap[i].name);
+    printf("  context switches: %u, background heartbeat: %u\n", cs, bg);
 }
 static void cmd_cpuinfo(void) {
     printf("Vendor   : %s\n", boot.vendor);
@@ -1015,7 +1049,7 @@ static void cmd_cpuinfo(void) {
 }
 static void cmd_heaptest(void) {
     void *p[16]; bool ok = true;
-    for (int i = 0; i < 16; i++) { p[i] = kmalloc(64 * (i + 1)); if (!p[i]) ok = false; else memset(p[i], i, 64 * (i + 1)); }
+    for (u32 i = 0; i < 16; i++) { size_t sz = 64u * (i + 1u); p[i] = kmalloc(sz); if (!p[i]) ok = false; else memset(p[i], (int)i, sz); }
     for (int i = 0; i < 16; i += 2) kfree(p[i]);
     void *big = kmalloc(4000);            /* must fit in coalesced space or tail */
     if (!big) ok = false;
@@ -1132,6 +1166,7 @@ static bool parse_u32_auto(const char *s, u32 *out) {
         else if (base == 16 && *s >= 'a' && *s <= 'f') d = (u32)(*s - 'a' + 10);
         else if (base == 16 && *s >= 'A' && *s <= 'F') d = (u32)(*s - 'A' + 10);
         else return false;
+        if (val > (0xFFFFFFFFu - d) / base) return false;
         val = val * base + d;
         any = true;
         s++;
@@ -1268,6 +1303,68 @@ static void cmd_calc(const char *arg) {
     printf("= %d (0x%x)\n", res, (u32)res);
 }
 
+static void cmd_sysinfo(void) {
+    char up[9]; format_uptime(up);
+    printf("MiniOS v%s (i386 freestanding, PIT %u Hz)\n", KERNEL_VERSION, PIT_HZ);
+    printf("  CPU     : %s", boot.vendor);
+    if (cpu_mhz) printf(" (~%u MHz)", cpu_mhz);
+    putchar('\n');
+    printf("  Memory  : ~%u MiB RAM | Heap %u/%u KiB | Frames %u/%u\n",
+           boot.phys_top >> 20, heap_stats.bytes_used >> 10,
+           (heap_end - heap_start) >> 10, frames_used, frame_count);
+    printf("  Uptime  : %s (%u ticks, %u switches) | Drivers: %d\n",
+           up, ticks, context_switches, driver_manager_count());
+}
+
+static void cmd_bench(void) {
+    u32 t0 = ticks;
+    u32 ops = 0;
+    for (u32 i = 0; i < 256; i++) {
+        void *p = kmalloc(256);
+        if (p) { memset(p, (int)(i & 0xFFu), 256); kfree(p); ops++; }
+    }
+    u32 t1 = ticks;
+    u8 *a = kmalloc(32768), *b = kmalloc(32768);
+    u32 m0 = ticks;
+    if (a && b) {
+        memset(a, 0xA5, 32768);
+        for (int r = 0; r < 64; r++) fast_memcpy(b, a, 32768);
+    }
+    u32 m1 = ticks;
+    kfree(a); kfree(b);
+    printf("bench: %u heap alloc/free cycles in %u ms; 2 MiB fast_memcpy in %u ms\n",
+           ops, (t1 - t0) * (1000u / PIT_HZ), (m1 - m0) * (1000u / PIT_HZ));
+}
+
+static void cmd_beep(const char *arg) {
+    u32 freq = 880, ms = 150;
+    if (*arg) {
+        u32 v = 0;
+        if (parse_u32_auto(arg, &v) && v >= 50 && v <= 10000) freq = v;
+        const char *sp = arg;
+        while (*sp && *sp != ' ') sp++;
+        while (*sp == ' ') sp++;
+        if (*sp && parse_u32_auto(sp, &v) && v >= 10 && v <= 2000) ms = v;
+    }
+    u32 div = 1193182u / freq;
+    outb(0x43, 0xB6);
+    outb(0x42, (u8)(div & 0xFFu));
+    outb(0x42, (u8)(div >> 8));
+    u8 tmp = inb(0x61);
+    outb(0x61, (u8)(tmp | 0x03u));
+    sleep_ms(ms);
+    outb(0x61, (u8)(inb(0x61) & ~0x03u));
+    printf("beep %u Hz (%u ms)\n", freq, ms);
+}
+
+static const char *const shell_cmds[] = {
+    "help", "clear", "mem", "meminfo", "ps", "cpuinfo", "uptime", "ticks",
+    "version", "uname", "history", "echo", "color", "calc", "hexdump",
+    "alloc", "heaptest", "spawn", "kill", "syscall", "sleep", "bp",
+    "crash", "ud", "drivers", "date", "sysinfo", "bench", "beep",
+    "disk", "reboot", "halt"
+};
+
 static void shell_execute(char *line) {
     while (*line == ' ') line++;
     if (!*line) return;
@@ -1316,6 +1413,9 @@ static void shell_execute(char *line) {
     else if (!strcmp(line, "ud")) __asm__ volatile("ud2");
     else if (!strcmp(line, "drivers")) cmd_drivers();
     else if (!strcmp(line, "date")) cmd_date();
+    else if (!strcmp(line, "sysinfo")) cmd_sysinfo();
+    else if (!strcmp(line, "bench")) cmd_bench();
+    else if (!strcmp(line, "beep")) cmd_beep(arg);
     else if (!strcmp(line, "disk")) cmd_disk(arg);
     else if (!strcmp(line, "reboot")) reboot();
     else if (!strcmp(line, "halt")) { print("halted.\n"); disable_interrupts(); for (;;) halt(); }
@@ -1353,6 +1453,24 @@ static void shell_run(void) {
             shell_prompt();
         } else if (c == '\b') {
             if (len) { len--; putchar('\b'); }
+        } else if (c == '\t') {
+            line[len] = 0;
+            if (len > 0 && !strchr(line, ' ')) {
+                int matches = 0, last = -1;
+                for (int i = 0; i < (int)(sizeof(shell_cmds) / sizeof(shell_cmds[0])); i++) {
+                    if (!strncmp(shell_cmds[i], line, len)) { matches++; last = i; }
+                }
+                if (matches == 1 && last >= 0) {
+                    shell_replace_line(line, &len, shell_cmds[last]);
+                } else if (matches > 1) {
+                    putchar('\n');
+                    for (int i = 0; i < (int)(sizeof(shell_cmds) / sizeof(shell_cmds[0])); i++)
+                        if (!strncmp(shell_cmds[i], line, len)) printf("  %s", shell_cmds[i]);
+                    putchar('\n');
+                    shell_prompt();
+                    print(line);
+                }
+            }
         } else if (c == 12) {                         /* Ctrl-L */
             clear_screen(); len = 0; hist_pos = -1; shell_prompt();
         } else if (c == 3) {                          /* Ctrl-C */
