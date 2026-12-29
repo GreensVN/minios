@@ -468,9 +468,64 @@
                     SHELL: '/bin/bash'
                 };
                 
+                this.activeTimers = new Set();
+                this.loadPersistentState();
                 this.init();
                 this.showWelcome();
                 this.startSystemMonitor();
+            }
+
+            scheduleTimer(fn, delayMs) {
+                const id = setTimeout(() => {
+                    this.activeTimers.delete(id);
+                    fn();
+                }, delayMs);
+                this.activeTimers.add(id);
+                return id;
+            }
+
+            clearActiveTimers() {
+                for (const id of this.activeTimers) {
+                    clearTimeout(id);
+                }
+                this.activeTimers.clear();
+            }
+
+            loadPersistentState() {
+                try {
+                    const savedFs = localStorage.getItem('minios_terminal_vfs_v1');
+                    if (savedFs) {
+                        const parsed = JSON.parse(savedFs);
+                        if (parsed && parsed['/'] && parsed['/'].type === 'dir') {
+                            this.fileSystem = parsed;
+                        }
+                    }
+                    const savedHist = localStorage.getItem('minios_terminal_history_v1');
+                    if (savedHist) {
+                        const hist = JSON.parse(savedHist);
+                        if (Array.isArray(hist)) this.history = hist.slice(-200);
+                    }
+                } catch (e) {
+                    // Ignore storage errors in restricted environments
+                }
+            }
+
+            savePersistentState() {
+                try {
+                    localStorage.setItem('minios_terminal_vfs_v1', JSON.stringify(this.fileSystem));
+                    localStorage.setItem('minios_terminal_history_v1', JSON.stringify(this.history.slice(-200)));
+                } catch (e) {
+                    // Ignore quota/storage errors
+                }
+            }
+
+            cmdResetfs() {
+                this.fileSystem = this.initFileSystem();
+                this.currentDir = '/';
+                try {
+                    localStorage.removeItem('minios_terminal_vfs_v1');
+                } catch (e) {}
+                this.print('Virtual filesystem reset to defaults.', 'success');
             }
 
             init() {
@@ -599,7 +654,12 @@
                     this.cmdClear();
                 } else if (e.ctrlKey && e.key === 'c') {
                     e.preventDefault();
-                    this.print('^C');
+                    if (this.activeTimers && this.activeTimers.size > 0) {
+                        this.clearActiveTimers();
+                        this.print('^C (process interrupted)', 'warning');
+                    } else {
+                        this.print('^C');
+                    }
                     this.input.value = '';
                 }
             }
@@ -676,7 +736,11 @@
             }
 
             getAllCommands() {
-                return Object.keys(this).filter(k => k.startsWith('cmd')).map(k => k.slice(3).toLowerCase());
+                const proto = Object.getPrototypeOf(this);
+                return Object.getOwnPropertyNames(proto)
+                    .filter(k => k.startsWith('cmd') && typeof this[k] === 'function')
+                    .map(k => k.slice(3).toLowerCase())
+                    .sort();
             }
 
             showWelcome() {
@@ -727,6 +791,7 @@
                     this.print('Type "help" for available commands', 'info');
                 }
 
+                this.savePersistentState();
                 this.scrollToBottom();
             }
 
@@ -734,21 +799,19 @@
             
             cmdHelp(args) {
                 const commands = {
-                    'System': ['help', 'about', 'clear', 'history', 'tutorial', 'version', 'license', 'credits'],
-                    'Files': ['ls', 'cd', 'pwd', 'cat', 'tree', 'mkdir', 'touch', 'rm', 'cp', 'mv', 'find', 'grep', 'chmod', 'chown', 'ln', 'file', 'du', 'df', 'stat'],
-                    'Editor': ['nano', 'edit', 'vim'],
-                    'Processes': ['ps', 'top', 'kill', 'killall', 'jobs', 'fg', 'bg', 'nice', 'renice'],
-                    'System Info': ['uname', 'uptime', 'date', 'neofetch', 'sysinfo', 'meminfo', 'diskinfo', 'lscpu', 'lsusb', 'lspci', 'dmidecode'],
-                    'Network': ['netstat', 'ping', 'ifconfig', 'route', 'arp', 'traceroute', 'nslookup', 'telnet', 'ssh', 'curl', 'wget', 'nc'],
-                    'Users': ['whoami', 'id', 'su', 'sudo', 'users', 'groups', 'passwd', 'adduser', 'deluser', 'usermod'],
-                    'Package': ['apt', 'dpkg', 'rpm', 'yum', 'pacman', 'snap'],
-                    'System Control': ['reboot', 'shutdown', 'poweroff', 'halt', 'systemctl', 'service'],
-                    'Utilities': ['echo', 'printf', 'date', 'cal', 'bc', 'expr', 'factor', 'seq', 'yes', 'sleep', 'watch'],
-                    'Text Processing': ['head', 'tail', 'wc', 'sort', 'uniq', 'cut', 'paste', 'tr', 'sed', 'awk'],
-                    'Archive': ['tar', 'gzip', 'gunzip', 'zip', 'unzip', 'bzip2', 'xz'],
-                    'Fun': ['matrix', 'fortune', 'banner', 'cowsay', 'cmatrix', 'sl', 'hollywood', 'figlet', 'lolcat', 'snake', 'tetris'],
-                    'Appearance': ['theme', 'color', 'font'],
-                    'Environment': ['env', 'export', 'unset', 'alias', 'unalias', 'which', 'whereis']
+                    'System': ['help', 'about', 'clear', 'history', 'tutorial', 'version', 'resetfs'],
+                    'Files': ['ls', 'cd', 'pwd', 'cat', 'tree', 'mkdir', 'touch', 'rm', 'cp', 'mv', 'find', 'grep', 'df'],
+                    'Editor': ['nano', 'edit'],
+                    'Processes': ['ps', 'top', 'kill'],
+                    'System Info': ['uname', 'uptime', 'date', 'neofetch', 'sysinfo', 'free', 'meminfo', 'diskinfo'],
+                    'Network': ['netstat', 'ping', 'ifconfig'],
+                    'Users': ['whoami', 'id'],
+                    'System Control': ['reboot', 'shutdown'],
+                    'Utilities': ['echo', 'calc'],
+                    'Text Processing': ['head', 'tail', 'wc'],
+                    'Fun': ['matrix', 'fortune', 'cowsay', 'figlet'],
+                    'Appearance': ['theme'],
+                    'Environment': ['env', 'export', 'alias']
                 };
 
                 this.print('\n╔════════════════════════════════════════════════════════════╗', 'info');
@@ -888,7 +951,7 @@
                 const chars = '01アイウエオカキクケコサシスセソタチツテトナニヌネノABCDEFGHIJKLMNOP';
                 
                 for (let i = 0; i < duration; i++) {
-                    setTimeout(() => {
+                    this.scheduleTimer(() => {
                         let line = '';
                         for (let j = 0; j < 80; j++) {
                             line += chars[Math.floor(Math.random() * chars.length)];
@@ -1385,7 +1448,7 @@
                 this.print(`PING ${host} (192.168.1.1) 56(84) bytes of data.`, 'info');
                 
                 for (let i = 0; i < 4; i++) {
-                    setTimeout(() => {
+                    this.scheduleTimer(() => {
                         const time = (Math.random() * 50 + 10).toFixed(1);
                         const ttl = 64 - Math.floor(Math.random() * 10);
                         this.print(`64 bytes from ${host}: icmp_seq=${i+1} ttl=${ttl} time=${time} ms`, 'success');
