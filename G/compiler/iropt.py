@@ -38,20 +38,20 @@ _EFFECTFUL = {"store", "call", "callptr", "asm", "panic", "check",
 
 
 class Stats:
-    __slots__ = ("folded", "copies", "dead", "blocks", "branches", "mem")
+    __slots__ = ("folded", "copies", "dead", "blocks", "branches", "mem", "cse", "hoisted")
 
     def __init__(self):
         self.folded = self.copies = self.dead = self.blocks = 0
-        self.branches = self.mem = 0
+        self.branches = self.mem = self.cse = self.hoisted = 0
 
     def total(self):
         return (self.folded + self.copies + self.dead + self.blocks
-                + self.branches + self.mem)
+                + self.branches + self.mem + self.cse + self.hoisted)
 
     def __str__(self):
         return (f"gấp hằng {self.folded}, sao chép {self.copies}, "
                 f"lệnh chết {self.dead}, block {self.blocks}, "
-                f"nhánh {self.branches}, ô nhớ {self.mem}")
+                f"nhánh {self.branches}, ô nhớ {self.mem}, CSE {self.cse}, LICM {self.hoisted}")
 
 
 # ----------------------------------------------------------------------
@@ -65,6 +65,8 @@ def optimize(mod: I.Module, stats: Stats = None) -> Stats:
             mem2reg(f, st)
             const_fold(f, st)
             copy_prop(f, st)
+            local_cse(f, st)
+            licm(f, st)
             simplify_cfg(f, st)
             dce(f, st)
             if st.total() == before:
@@ -151,8 +153,37 @@ def mem2reg(f: I.Func, st: Stats):
                         and a.name in info:
                     info[a.name]["other"] = True
 
+    # Mở rộng: ngoài alloca 1-block, cũng promote alloca chỉ-đọc (được store ĐÚNG 1 lần
+    # ở entry block và không bao giờ store lại — ví dụ tham số hàm / biến 'let' bất biến).
+    entry_label = f.blocks[0].label if f.blocks else None
+    store_counts = {n: 0 for n in info}
+    entry_store_val = {}
+    bad_ro = set()
+    for b in f.blocks:
+        seen_store = set()
+        for ins in b.instrs:
+            if not ins.args or not isinstance(ins.args[0], I.Value) or ins.args[0].kind != "temp":
+                continue
+            nm = ins.args[0].name
+            if nm not in info:
+                continue
+            if ins.op == "store":
+                store_counts[nm] += 1
+                if b.label == entry_label and store_counts[nm] == 1 and len(ins.args) > 1:
+                    val = ins.args[1]
+                    # Chỉ nhận giá trị hằng hoặc tham số/temp đã định nghĩa ở entry
+                    entry_store_val[nm] = val
+                    seen_store.add(nm)
+                else:
+                    bad_ro.add(nm)
+            elif ins.op == "load" and b.label == entry_label and nm not in seen_store:
+                bad_ro.add(nm)
+
+    ro_promo = {n for n, d in info.items()
+                if d["ok"] and not d["other"] and len(d["blocks"]) > 1
+                and store_counts.get(n) == 1 and n in entry_store_val and n not in bad_ro}
     promo = {n for n, d in info.items()
-             if d["ok"] and not d["other"] and len(d["blocks"]) <= 1}
+             if d["ok"] and not d["other"] and len(d["blocks"]) <= 1} | ro_promo
     # Loại các ô mà load/store dùng KIỂU KHÁC nhau: giá trị cất vào mang kiểu
     # nguồn, còn 'load' mang kiểu đích — chênh lệch đó chính là phép mở rộng
     # dấu/bề rộng mà backend sẽ sinh. Bỏ ô đi thì phép ấy biến mất
@@ -183,8 +214,11 @@ def mem2reg(f: I.Func, st: Stats):
     if not promo:
         return
 
-    for b in f.blocks:
-        cur = {}                       # tên alloca -> Value đang giữ
+    ro_promo &= promo
+    ro_vals = {}
+    use_map = _build_use_map(f)
+    for bi, b in enumerate(f.blocks):
+        cur = {} if bi == 0 else dict(ro_vals)  # tên alloca -> Value đang giữ
         out = []
         for ins in b.instrs:
             if ins.op == "alloca" and ins.dst is not None \
@@ -198,6 +232,8 @@ def mem2reg(f: I.Func, st: Stats):
                     isinstance(ins.args[0], I.Value) and \
                     ins.args[0].kind == "temp" and ins.args[0].name in promo:
                 cur[ins.args[0].name] = ins.args[1]
+                if bi == 0 and ins.args[0].name in ro_promo:
+                    ro_vals[ins.args[0].name] = ins.args[1]
                 st.mem += 1
                 continue
             if (ins.op == "load" and ins.args
@@ -210,7 +246,7 @@ def mem2reg(f: I.Func, st: Stats):
                 # đi thì phép đó biến mất ('-w' với w:u32 in ra 4294967295 thay
                 # vì -1).
                 if have is not None:
-                    _replace_uses(f, ins.dst.name, have)
+                    _replace_uses_fast(use_map, ins.dst.name, have)
                     st.mem += 1
                     continue
             out.append(ins)
@@ -219,11 +255,48 @@ def mem2reg(f: I.Func, st: Stats):
 
 def const_fold(f: I.Func, st: Stats):
     """Gấp phép toán mà MỌI toán hạng đều là hằng."""
+    use_map = _build_use_map(f)
     for b in f.blocks:
         for k, ins in enumerate(b.instrs):
             if ins.dst is None or len(ins.args) < 1:
                 continue
             if not all(_is_const(a) for a in ins.args):
+                # Rút gọn đại số (algebraic identities) an toàn kiểu
+                if len(ins.args) == 2 and ins.type is not None and ins.type.kind in ("int", "char"):
+                    a0, a1 = ins.args[0], ins.args[1]
+                    c0, c1 = _is_const(a0), _is_const(a1)
+                    v0 = _cv(a0) if c0 else None
+                    v1 = _cv(a1) if c1 else None
+                    alg = None
+                    if ins.op == "add":
+                        if c1 and v1 == 0 and _same_type(ins.type, a0.type): alg = a0
+                        elif c0 and v0 == 0 and _same_type(ins.type, a1.type): alg = a1
+                    elif ins.op == "sub":
+                        if c1 and v1 == 0 and _same_type(ins.type, a0.type): alg = a0
+                        elif a0.kind == "temp" and a1.kind == "temp" and a0.name == a1.name:
+                            alg = I.Value("const", const=0, type=ins.type)
+                    elif ins.op == "mul":
+                        if c1 and v1 == 1 and _same_type(ins.type, a0.type): alg = a0
+                        elif c0 and v0 == 1 and _same_type(ins.type, a1.type): alg = a1
+                        elif (c1 and v1 == 0) or (c0 and v0 == 0):
+                            alg = I.Value("const", const=0, type=ins.type)
+                    elif ins.op == "and":
+                        if (c1 and v1 == 0) or (c0 and v0 == 0):
+                            alg = I.Value("const", const=0, type=ins.type)
+                    elif ins.op == "or":
+                        if c1 and v1 == 0 and _same_type(ins.type, a0.type): alg = a0
+                        elif c0 and v0 == 0 and _same_type(ins.type, a1.type): alg = a1
+                    elif ins.op == "xor":
+                        if c1 and v1 == 0 and _same_type(ins.type, a0.type): alg = a0
+                        elif c0 and v0 == 0 and _same_type(ins.type, a1.type): alg = a1
+                        elif a0.kind == "temp" and a1.kind == "temp" and a0.name == a1.name:
+                            alg = I.Value("const", const=0, type=ins.type)
+                    elif ins.op in ("shl", "shr"):
+                        if c1 and v1 == 0 and _same_type(ins.type, a0.type): alg = a0
+                    if alg is not None:
+                        _replace_uses_fast(use_map, ins.dst.name, alg)
+                        b.instrs[k] = I.Instr("__nop", line=ins.line, col=ins.col)
+                        st.folded += 1
                 continue
             op = ins.op
             try:
@@ -265,13 +338,14 @@ def const_fold(f: I.Func, st: Stats):
                     continue
             except (TypeError, ValueError, ZeroDivisionError):
                 continue
-            _replace_uses(f, ins.dst.name, nv)
+            _replace_uses_fast(use_map, ins.dst.name, nv)
             b.instrs[k] = I.Instr("__nop", line=ins.line, col=ins.col)
             st.folded += 1
 
 
 def copy_prop(f: I.Func, st: Stats):
     """Lan truyền 'x = select(true, a, b)' và các phép gán tầm thường."""
+    use_map = _build_use_map(f)
     for b in f.blocks:
         for k, ins in enumerate(b.instrs):
             if ins.dst is None:
@@ -285,7 +359,7 @@ def copy_prop(f: I.Func, st: Stats):
                 repl = ins.args[0]        # ép kiểu về CHÍNH kiểu đó
             if repl is None:
                 continue
-            _replace_uses(f, ins.dst.name, repl)
+            _replace_uses_fast(use_map, ins.dst.name, repl)
             b.instrs[k] = I.Instr("__nop", line=ins.line, col=ins.col)
             st.copies += 1
 
@@ -392,13 +466,134 @@ def simplify_cfg(f: I.Func, st: Stats):
             break
 
 
-def _replace_uses(f: I.Func, name, newv):
+_PURE_CSE_OPS = {
+    "add", "sub", "mul", "and", "or", "xor",
+    "eq", "ne", "lt", "le", "gt", "ge",
+    "neg", "not", "bitnot", "cast",
+}
+_COMMUTATIVE_OPS = {"add", "mul", "and", "or", "xor", "eq", "ne"}
+
+
+def _val_key(v):
+    if isinstance(v, I.Value):
+        if v.kind == "const":
+            return ("c", type(v.const).__name__, v.const, repr(v.type))
+        return (v.kind, v.name, repr(v.type))
+    return ("raw", repr(v))
+
+
+def _build_use_map(f: I.Func):
+    """Xây bảng use-def: temp_name -> list[(instr_or_term, arg_idx)] để thay thế O(uses)."""
+    uses = {}
     for b in f.blocks:
         for ins in b.instrs:
-            ins.args = [newv if (isinstance(a, I.Value) and a.kind == "temp"
-                                 and a.name == name) else a
-                        for a in ins.args]
+            for idx, a in enumerate(ins.args):
+                if isinstance(a, I.Value) and a.kind == "temp":
+                    uses.setdefault(a.name, []).append((ins, idx))
         if b.term is not None:
-            b.term.args = [newv if (isinstance(a, I.Value) and a.kind == "temp"
-                                    and a.name == name) else a
-                           for a in b.term.args]
+            for idx, a in enumerate(b.term.args):
+                if isinstance(a, I.Value) and a.kind == "temp":
+                    uses.setdefault(a.name, []).append((b.term, idx))
+    return uses
+
+
+def local_cse(f: I.Func, st: Stats):
+    """Loại biểu thức con chung (Common Subexpression Elimination) trong cùng block."""
+    use_map = _build_use_map(f)
+    for b in f.blocks:
+        seen = {}
+        new_instrs = []
+        for ins in b.instrs:
+            if ins.op in _PURE_CSE_OPS and ins.dst is not None and ins.op not in _EFFECTFUL:
+                akeys = tuple(_val_key(a) for a in ins.args)
+                if ins.op in _COMMUTATIVE_OPS and len(akeys) == 2 and akeys[0] > akeys[1]:
+                    akeys = (akeys[1], akeys[0])
+                expr_key = (ins.op, repr(ins.type), akeys)
+                prev_val = seen.get(expr_key)
+                if prev_val is not None:
+                    _replace_uses_fast(use_map, ins.dst.name, prev_val)
+                    st.cse += 1
+                    continue
+                seen[expr_key] = ins.dst
+            new_instrs.append(ins)
+        b.instrs = new_instrs
+
+
+def licm(f: I.Func, st: Stats):
+    """Loop-Invariant Code Motion bảo thủ cho vòng lặp tự nhiên 1 preheader."""
+    if len(f.blocks) < 2:
+        return
+    lbl_to_idx = {b.label: i for i, b in enumerate(f.blocks)}
+    preds = {b.label: set() for b in f.blocks}
+    for b in f.blocks:
+        if b.term is not None:
+            for lb in b.term.labels:
+                if lb in preds:
+                    preds[lb].add(b.label)
+
+    # Tìm backedge (b -> h) nơi h xuất hiện trước hoặc bằng b trong danh sách block
+    for bi, b in enumerate(f.blocks):
+        if b.term is None:
+            continue
+        for h_lbl in b.term.labels:
+            hi = lbl_to_idx.get(h_lbl)
+            if hi is None or hi > bi or hi == 0:
+                continue
+            # Thu thập thân vòng lặp tự nhiên giữa hi..bi (đơn giản & an toàn: mọi block trong [hi..bi])
+            loop_blocks = f.blocks[hi:bi + 1]
+            loop_labels = {x.label for x in loop_blocks}
+            outside_preds = [p for p in preds[h_lbl] if p not in loop_labels]
+            if len(outside_preds) != 1:
+                continue
+            preheader = f.blocks[lbl_to_idx[outside_preds[0]]]
+            if preheader.term is None or preheader.term.op != "jump":
+                continue
+
+            # Tập mọi temp chắc chắn đã có giá trị tại cuối preheader
+            # (an toàn tuyệt đối: entry block + chính preheader)
+            pre_defs = {p[0] if isinstance(p, tuple) else getattr(p, "name", p) for p in (f.params or ())}
+            pre_defs |= {
+                ins.dst.name for ins in f.blocks[0].instrs if ins.dst is not None
+            }
+            if preheader is not f.blocks[0]:
+                pre_defs |= {
+                    ins.dst.name for ins in preheader.instrs if ins.dst is not None
+                }
+            # Hoist lệnh thuần tuý trong header và thân vòng lặp đơn giản (không thể trap)
+            # khi mọi toán hạng temp nằm trong pre_defs.
+            cand_blocks = [f.blocks[hi]]
+            if len(loop_blocks) == 2 and f.blocks[hi + 1] is b:
+                cand_blocks.append(f.blocks[hi + 1])
+            for blk in cand_blocks:
+                kept = []
+                for ins in blk.instrs:
+                    if (ins.op in _PURE_CSE_OPS and ins.dst is not None
+                            and ins.op not in _EFFECTFUL):
+                        invariant = all(
+                            (not (isinstance(a, I.Value) and a.kind == "temp"))
+                            or (a.name in pre_defs)
+                            for a in ins.args
+                        )
+                        if invariant:
+                            preheader.instrs.append(ins)
+                            pre_defs.add(ins.dst.name)
+                            st.hoisted += 1
+                            continue
+                    kept.append(ins)
+                blk.instrs = kept
+
+
+def _replace_uses_fast(use_map, name, newv):
+    targets = use_map.pop(name, ())
+    if not targets:
+        return
+    new_is_temp = isinstance(newv, I.Value) and newv.kind == "temp"
+    for owner, idx in targets:
+        owner.args[idx] = newv
+        if new_is_temp:
+            use_map.setdefault(newv.name, []).append((owner, idx))
+
+
+def _replace_uses(f: I.Func, name, newv):
+    use_map = _build_use_map(f)
+    _replace_uses_fast(use_map, name, newv)

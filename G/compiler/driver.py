@@ -137,6 +137,8 @@ def compile_to_c(main_path, freestanding=False, no_warnings=False,
         raise first
     except CheckError as e:
         raise _to_gerror(e)
+    from . import memcheck
+    memcheck.check_program(prog, ck)
     # Cảnh báo (không chặn biên dịch): in sau khi checker chạy xong sạch.
     if ck.warnings and not no_warnings:
         for msg, wline, wcol, wfile in ck.warnings:
