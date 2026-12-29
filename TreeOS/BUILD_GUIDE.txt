@@ -1,5 +1,5 @@
 ================================================================================
-  MiniOS v4.1 - Build & Run Guide / Quick Reference Card
+  MiniOS v4.3 - Build & Run Guide / Quick Reference Card
 ================================================================================
 
 1. TOOLCHAIN
@@ -67,6 +67,7 @@
   disk [lba]           echo <text>          color <fg> [bg]  alloc <bytes>
   heaptest             spawn [n]            kill <pid>       syscall
   sleep <ms>           bp                   crash            ud
+  version / uname      history              calc <expr>      hexdump <addr> [len]
   reboot               halt
 
 5. TROUBLESHOOTING
