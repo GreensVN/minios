@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  build.sh - one-shot build / run helper for MiniOS v4.1
+#  build.sh - one-shot build / run helper for MiniOS v4.2
 #
 #     ./build.sh            build output/minios.img
 #     ./build.sh run        build and boot in QEMU (graphical)
@@ -28,6 +28,7 @@ check_deps() {
     info "Checking toolchain"
     need nasm "install nasm"
     need gcc  "install gcc"
+    need g++  "install g++"
     need ld   "install binutils"
     need make "install make"
     need objcopy "install binutils"

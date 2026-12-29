@@ -90,7 +90,7 @@ public:
         case 0x38: alt = !release; return;
         case 0x3A: if (!release) caps = !caps; return;
         }
-        if (release) return;
+        if (release || sc >= 128) return;
         char c = shift ? scancodeToAsciiShift[sc] : scancodeToAscii[sc];
         if (!c) return;
         if (caps && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) c ^= 0x20;
@@ -180,12 +180,13 @@ public:
         model[40] = 0;
         for (int i = 39; i >= 0 && model[i] == ' '; i--) model[i] = 0;
         sectorCount = (static_cast<uint32_t>(id[61]) << 16) | id[60];
+        if (sectorCount == 0) return false;
         initialized = true;
         return true;
     }
 
     bool readSector(uint32_t lba, uint8_t *buf) {
-        if (!initialized || lba >= sectorCount || !waitNotBusy()) return false;
+        if (!initialized || !buf || lba >= sectorCount || lba >= 0x10000000u || !waitNotBusy()) return false;
         setupLBA(lba, 0x20);
         if (!waitNotBusy() || !waitDRQ()) return false;
         uint16_t *w = reinterpret_cast<uint16_t *>(buf);
@@ -195,7 +196,7 @@ public:
     }
 
     bool writeSector(uint32_t lba, const uint8_t *buf) {
-        if (!initialized || lba >= sectorCount || !waitNotBusy()) return false;
+        if (!initialized || !buf || lba >= sectorCount || lba >= 0x10000000u || !waitNotBusy()) return false;
         setupLBA(lba, 0x30);
         if (!waitNotBusy() || !waitDRQ()) return false;
         const uint16_t *w = reinterpret_cast<const uint16_t *>(buf);
@@ -236,13 +237,16 @@ public:
 
 // ------------------------------------------------------------------- CMOS RTC
 class RTCDriver : public Driver {
-    static uint8_t readReg(uint8_t r) { PortIO::outb(0x70, static_cast<uint8_t>(0x80 | r)); return PortIO::inb(0x71); }
+    static uint8_t readReg(uint8_t r) { PortIO::outb(0x70, static_cast<uint8_t>(r & 0x7F)); return PortIO::inb(0x71); }
     static uint8_t bcd(uint8_t v, bool isBcd) { return isBcd ? static_cast<uint8_t>((v >> 4) * 10 + (v & 0x0F)) : v; }
 
-    void readRaw(rtc_datetime_t &d) {
-        while (readReg(0x0A) & 0x80) ;               // update in progress
+    bool readRaw(rtc_datetime_t &d) {
+        int guard = 100000;
+        while ((readReg(0x0A) & 0x80) && --guard > 0) ; // update in progress
+        if (guard <= 0) return false;
         d.second = readReg(0x00); d.minute = readReg(0x02); d.hour = readReg(0x04);
         d.day = readReg(0x07); d.month = readReg(0x08); d.year = readReg(0x09);
+        return true;
     }
 
 public:
@@ -253,8 +257,16 @@ public:
     bool read(rtc_datetime_t *out) {
         if (!initialized || !out) return false;
         rtc_datetime_t a, b;
-        do { readRaw(a); readRaw(b); }               // read twice until stable
-        while (a.second != b.second || a.minute != b.minute || a.hour != b.hour || a.day != b.day);
+        bool stable = false;
+        for (int tries = 0; tries < 16; tries++) {
+            if (!readRaw(a) || !readRaw(b)) return false;
+            if (a.second == b.second && a.minute == b.minute && a.hour == b.hour &&
+                a.day == b.day && a.month == b.month && a.year == b.year) {
+                stable = true;
+                break;
+            }
+        }
+        if (!stable) return false;
         uint8_t regB = readReg(0x0B);
         bool isBcd = !(regB & 0x04);
         bool h24   = regB & 0x02;
@@ -282,8 +294,10 @@ public:
     DriverManager() : count(0) { for (auto &d : drivers) d = nullptr; }
 
     bool add(Driver *d) {
-        if (count >= MAX_DRIVERS || !d) return false;
-        if (!d->init()) return false;
+        if (!d) return false;
+        if (byId(d->getId())) return true;
+        if (count >= MAX_DRIVERS) return false;
+        if (!d->isInitialized() && !d->init()) return false;
         drivers[count++] = d;
         return true;
     }

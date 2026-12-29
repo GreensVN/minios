@@ -1,5 +1,5 @@
 # =============================================================================
-#  Makefile - MiniOS v4.1
+#  Makefile - MiniOS v4.2
 #
 #  make            build bootloader + kernel + disk image (output/minios.img)
 #  make run        boot the image in QEMU
@@ -13,6 +13,7 @@
 CROSS    ?=
 ASM      := nasm
 CC       := $(CROSS)gcc
+CXX      := $(CROSS)g++
 LD       := $(CROSS)ld
 OBJCOPY  := $(CROSS)objcopy
 OBJDUMP  := $(CROSS)objdump
@@ -81,7 +82,7 @@ $(BUILD)/kernel.o: $(KERNEL_SRC) kernel.h | $(BUILD)
 
 $(BUILD)/driver_manager.o: $(DRIVER_SRC) driver_manager.h kernel.h | $(BUILD)
 	@printf "$(BLUE)[c++]$(NC) %s\n" $<
-	@$(CC) $(CXXFLAGS) -c $< -o $@
+	@$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(KERNEL_ELF): $(OBJS) linker.ld
 	@printf "$(BLUE)[ld ]$(NC) %s\n" $@
@@ -99,7 +100,7 @@ $(DISK_IMAGE): $(BOOT_BIN) $(KERNEL_BIN) | $(OUT)
 # ---------------------------------------------------------------- ISO --------
 $(ISO)/boot/grub/grub.cfg:
 	@mkdir -p $(dir $@)
-	@printf 'set timeout=3\nset default=0\nmenuentry "MiniOS v4.1" {\n    multiboot /boot/kernel.elf\n    boot\n}\n' > $@
+	@printf 'set timeout=3\nset default=0\nmenuentry "MiniOS v4.2" {\n    multiboot /boot/kernel.elf\n    boot\n}\n' > $@
 
 .PHONY: iso
 iso: $(ISO_IMAGE)
