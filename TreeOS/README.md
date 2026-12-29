@@ -1,4 +1,4 @@
-# MiniOS (TreeOS) v4.1 — a small educational x86 operating system
+# MiniOS (TreeOS) v4.2 — a small educational x86 operating system
 
 MiniOS is a from-scratch 32-bit x86 kernel written in C and NASM assembly, small
 enough to read in an afternoon but complete enough to *actually boot*: it has its
@@ -41,7 +41,7 @@ your toolchain can produce 32-bit code first.
 ### What you should see
 
 ```
-MiniOS v4.1.0 - 32-bit protected mode kernel
+MiniOS v4.2.0 - 32-bit protected mode kernel
 [BOOT] MiniOS bootloader, magic 0x4d494e49
 [MEM ] 639 KiB low, 261120 KiB high, 5 E820 entries, top 0x10000000
 [KRNL] 0x00100000 - 0x00112000 (72 KiB)
@@ -113,7 +113,7 @@ TreeOS/
 ├── FileSystemSimulator.java  inode/block file-system simulator (javac + java FileSystemSimulator)
 ├── NetworkStackSimulator.cs  Ethernet/IP/TCP framing simulator (dotnet / csc)
 ├── Terminal.html         browser terminal UI
-└── desktop.js            browser desktop UI (loaded by Terminal.html)
+└── desktop.js            standalone React desktop UI component
 ```
 
 ### Boot protocol
@@ -137,7 +137,7 @@ The kernel header at the start of the image:
 |---|---|
 | +0 | `jmp` to entry |
 | +8 | magic `0xDEADBEEF` |
-| +12 | version `0x00040100` (4.1.0) |
+| +12 | version `0x00040200` (4.2.0) |
 | +16 | end of the loaded image (`_load_end`) |
 | +20 | end of BSS (`_bss_end`) |
 | +24 | Multiboot 1 header |

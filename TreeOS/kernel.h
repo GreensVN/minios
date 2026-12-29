@@ -1,4 +1,4 @@
-/* kernel.h - shared kernel definitions for MiniOS v4.1 */
+/* kernel.h - shared kernel definitions for MiniOS v4.2 */
 #ifndef MINIOS_KERNEL_H
 #define MINIOS_KERNEL_H
 

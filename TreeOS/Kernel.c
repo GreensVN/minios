@@ -1,5 +1,5 @@
 /* =============================================================================
- *  Kernel.c - MiniOS v4.1 kernel
+ *  Kernel.c - MiniOS v4.2 kernel
  *
  *  Build (see Makefile):
  *    gcc -m32 -c Kernel.c -o kernel.o -ffreestanding -fno-pie -O2 -Wall -Wextra
@@ -19,7 +19,7 @@
 #include "kernel.h"
 #include "driver_manager.h"
 
-#define KERNEL_VERSION "4.1.0"
+#define KERNEL_VERSION "4.2.0"
 
 /* ------------------------------------------------------------------ VGA -- */
 #define VGA_MEMORY   ((volatile u16 *)0xB8000)
@@ -475,10 +475,21 @@ static char kb_getc(void) {
     while (!(c = kb_getc_nonblock())) halt();
     return c;
 }
+#define KEY_UP   0x11
+#define KEY_DOWN 0x12
+#define KEY_F1   0x13
+
 static void keyboard_irq(void) {
     u8 sc = inb(0x60);
     if (sc == 0xE0) { kb_extended = true; return; }
-    if (kb_extended) { kb_extended = false; return; }     /* arrows etc: ignored */
+    if (kb_extended) {
+        kb_extended = false;
+        if (!(sc & 0x80)) {
+            if (sc == 0x48) kb_push(KEY_UP);
+            else if (sc == 0x50) kb_push(KEY_DOWN);
+        }
+        return;
+    }
     bool release = sc & 0x80;
     sc &= 0x7F;
     switch (sc) {
@@ -486,6 +497,7 @@ static void keyboard_irq(void) {
     case 0x1D: kb_ctrl = !release; return;
     case 0x38: kb_alt = !release; return;
     case 0x3A: if (!release) kb_caps = !kb_caps; return;
+    case 0x3B: if (!release) kb_push(KEY_F1); return;      /* F1: help */
     }
     if (release || sc >= 128) return;
     char c = kb_shift ? kb_map_shift[sc] : kb_map[sc];
@@ -557,15 +569,30 @@ void *kmalloc_aligned(size_t size, u32 align) {
 }
 void *kmalloc(size_t size) { return kmalloc_aligned(size, 16); }
 void *kcalloc(size_t n, size_t sz) {
-    void *p = kmalloc(n * sz);
-    if (p) memset(p, 0, n * sz);
+    if (n && sz > (size_t)-1 / n) return NULL;
+    size_t total = n * sz;
+    void *p = kmalloc(total);
+    if (p) memset(p, 0, total);
     return p;
+}
+static bool heap_ptr_valid(const void *ptr) {
+    u32 addr = (u32)ptr;
+    return heap_head && addr >= heap_start + sizeof(block_t) && addr < heap_end;
 }
 void kfree(void *ptr) {
     if (!ptr) return;
-    block_t *b = (block_t *)ptr - 1;
-    if (b->magic != BLOCK_MAGIC || !b->used) { WARN("kfree(%p): bad block\n", ptr); return; }
     u32 f = irq_save(); spinlock_acquire(&heap_lock);
+    if (!heap_ptr_valid(ptr)) {
+        spinlock_release(&heap_lock); irq_restore(f);
+        WARN("kfree(%p): out of heap bounds\n", ptr);
+        return;
+    }
+    block_t *b = (block_t *)ptr - 1;
+    if (b->magic != BLOCK_MAGIC || !b->used) {
+        spinlock_release(&heap_lock); irq_restore(f);
+        WARN("kfree(%p): bad block\n", ptr);
+        return;
+    }
     b->used = false;
     heap_stats.frees++; heap_stats.bytes_used -= b->size;
     if (b->next && !b->next->used) {                       /* merge with next */
@@ -583,10 +610,21 @@ void kfree(void *ptr) {
 void *krealloc(void *ptr, size_t size) {
     if (!ptr) return kmalloc(size);
     if (!size) { kfree(ptr); return NULL; }
+    u32 f = irq_save(); spinlock_acquire(&heap_lock);
+    if (!heap_ptr_valid(ptr)) {
+        spinlock_release(&heap_lock); irq_restore(f);
+        return NULL;
+    }
     block_t *b = (block_t *)ptr - 1;
-    if (b->size >= size) return ptr;
+    if (b->magic != BLOCK_MAGIC || !b->used) {
+        spinlock_release(&heap_lock); irq_restore(f);
+        return NULL;
+    }
+    size_t old_size = b->size;
+    spinlock_release(&heap_lock); irq_restore(f);
+    if (old_size >= size) return ptr;
     void *n = kmalloc(size);
-    if (n) { memcpy(n, ptr, b->size); kfree(ptr); }
+    if (n) { memcpy(n, ptr, old_size); kfree(ptr); }
     return n;
 }
 static u32 heap_free_bytes(void) {
@@ -677,7 +715,7 @@ static task_t *task_create(const char *name, void (*entry)(void)) {
     if (!t) { irq_restore(f); return NULL; }
     memset(t, 0, sizeof(*t));
     t->stack = kmalloc_aligned(TASK_STACK_SIZE, 16);
-    if (!t->stack) { irq_restore(f); return NULL; }
+    if (!t->stack) { t->state = TASK_ZOMBIE; irq_restore(f); return NULL; }
     strncpy(t->name, name, sizeof(t->name) - 1);
     t->pid = next_pid++;
     t->entry = entry;
@@ -708,19 +746,33 @@ static void schedule(void) {
     task_t *prev = current;
     task_t *t = current->next;
     task_t *next = NULL;
-    for (int i = 0; i < MAX_TASKS && t; i++, t = t->next) {
-        if (t->state == TASK_SLEEPING && (i32)(ticks - t->wake_tick) >= 0) t->state = TASK_READY;
-        if (t->state == TASK_READY || (t->state == TASK_RUNNING && t == prev)) { next = t; break; }
-    }
-    /* unlink zombies behind us (never the one we are running on) */
-    task_t *p = prev;
-    for (int i = 0; i < MAX_TASKS; i++) {
-        task_t *z = p->next;
-        if (z == prev) break;
-        if (z->state == TASK_ZOMBIE && z != prev) { p->next = z->next; task_reap(z); continue; }
-        p = z;
+    for (;;) {
+        t = prev->next;
+        for (int i = 0; i < MAX_TASKS && t; i++, t = t->next) {
+            if (t->state == TASK_SLEEPING && (i32)(ticks - t->wake_tick) >= 0) t->state = TASK_READY;
+            if (!next && (t->state == TASK_READY || (t->state == TASK_RUNNING && t == prev))) next = t;
+            if (t == prev) break;
+        }
+        /* unlink zombies behind us (never the one we are running on) */
+        task_t *p = prev;
+        for (int i = 0; i < MAX_TASKS; i++) {
+            task_t *z = p->next;
+            if (z == prev) break;
+            if (z->state == TASK_ZOMBIE && z != prev) { p->next = z->next; task_reap(z); continue; }
+            p = z;
+        }
+        if (next) break;
+        /* All tasks are sleeping: idle until the next timer interrupt wakes one. */
+        if (prev->state == TASK_SLEEPING) {
+            enable_interrupts();
+            halt();
+            disable_interrupts();
+            continue;
+        }
+        break;
     }
     if (!next || next == prev) {
+        if (prev->state == TASK_READY) prev->state = TASK_RUNNING;
         if (prev->state == TASK_RUNNING) prev->quantum = QUANTUM_TICKS;
         return;
     }
@@ -787,7 +839,7 @@ u32 syscall_handler(interrupt_frame_t *f) {
         if (a1 == 0 && a3) { ((char *)a2)[0] = kb_getc(); ret = 1; }
         break;
     case SYSCALL_GETPID: ret = current ? current->pid : 0; break;
-    case SYSCALL_YIELD:  schedule(); ret = 0; break;
+    case SYSCALL_YIELD:  yield(); ret = 0; break;
     case SYSCALL_SLEEP:  sleep_ms(a1); ret = 0; break;
     case SYSCALL_UPTIME: ret = ticks * (1000 / PIT_HZ); break;
     case SYSCALL_EXIT:
@@ -1062,7 +1114,15 @@ static void shell_execute(char *line) {
     else if (!strcmp(line, "uptime")) { char b[9]; format_uptime(b); printf("up %s (%u ticks @ %u Hz)\n", b, ticks, PIT_HZ); }
     else if (!strcmp(line, "ticks")) printf("%u\n", ticks);
     else if (!strcmp(line, "echo")) { print(arg); putchar('\n'); }
-    else if (!strcmp(line, "color")) { int c = atoi_simple(arg) & 15; set_color((u8)c, VGA_BLACK); printf("colour %d\n", c); }
+    else if (!strcmp(line, "color")) {
+        int fg = atoi_simple(arg) & 15, bg = VGA_BLACK;
+        const char *sp = arg;
+        while (*sp && *sp != ' ') sp++;
+        while (*sp == ' ') sp++;
+        if (*sp) bg = atoi_simple(sp) & 15;
+        set_color((u8)fg, (u8)bg);
+        printf("colour fg=%d bg=%d\n", fg, bg);
+    }
     else if (!strcmp(line, "alloc")) {
         int n = atoi_simple(arg); if (n <= 0) n = 1024;
         void *p = kmalloc((size_t)n);
@@ -1084,24 +1144,67 @@ static void shell_execute(char *line) {
     else if (!strcmp(line, "halt")) { print("halted.\n"); disable_interrupts(); for (;;) halt(); }
     else printf("unknown command '%s' (try 'help')\n", line);
 }
+#define SHELL_HIST_MAX 8
+static char shell_hist[SHELL_HIST_MAX][SHELL_LINE_MAX];
+static u32  shell_hist_count = 0;
+
+static void shell_replace_line(char *line, u32 *len, const char *src) {
+    while (*len) { (*len)--; putchar('\b'); }
+    while (src[*len] && *len < SHELL_LINE_MAX - 1) {
+        line[*len] = src[*len];
+        putchar(line[*len]);
+        (*len)++;
+    }
+    line[*len] = 0;
+}
+
 static void shell_run(void) {
     char line[SHELL_LINE_MAX];
     u32 len = 0;
+    int hist_pos = -1;
     shell_prompt();
     for (;;) {
         char c = kb_getc();
         if (c == '\n') {
             putchar('\n');
             line[len] = 0;
+            if (len > 0) {
+                u32 slot = shell_hist_count % SHELL_HIST_MAX;
+                strncpy(shell_hist[slot], line, SHELL_LINE_MAX - 1);
+                shell_hist[slot][SHELL_LINE_MAX - 1] = 0;
+                shell_hist_count++;
+            }
+            hist_pos = -1;
             shell_execute(line);
             len = 0;
             shell_prompt();
         } else if (c == '\b') {
             if (len) { len--; putchar('\b'); }
         } else if (c == 12) {                         /* Ctrl-L */
-            clear_screen(); len = 0; shell_prompt();
+            clear_screen(); len = 0; hist_pos = -1; shell_prompt();
         } else if (c == 3) {                          /* Ctrl-C */
-            print("^C\n"); len = 0; shell_prompt();
+            print("^C\n"); len = 0; hist_pos = -1; shell_prompt();
+        } else if (c == KEY_F1) {                     /* F1: help */
+            print("help\n");
+            cmd_help();
+            len = 0; hist_pos = -1;
+            shell_prompt();
+        } else if (c == KEY_UP) {
+            u32 avail = shell_hist_count < SHELL_HIST_MAX ? shell_hist_count : SHELL_HIST_MAX;
+            if (avail > 0 && hist_pos + 1 < (int)avail) {
+                hist_pos++;
+                u32 idx = (shell_hist_count - 1 - (u32)hist_pos) % SHELL_HIST_MAX;
+                shell_replace_line(line, &len, shell_hist[idx]);
+            }
+        } else if (c == KEY_DOWN) {
+            if (hist_pos > 0) {
+                hist_pos--;
+                u32 idx = (shell_hist_count - 1 - (u32)hist_pos) % SHELL_HIST_MAX;
+                shell_replace_line(line, &len, shell_hist[idx]);
+            } else if (hist_pos == 0) {
+                hist_pos = -1;
+                shell_replace_line(line, &len, "");
+            }
         } else if (c >= 32 && c < 127 && len < SHELL_LINE_MAX - 1) {
             line[len++] = c;
             putchar(c);
