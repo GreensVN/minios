@@ -1,4 +1,4 @@
-// NetworkStackSimulator.cs - Mô phỏng Network Stack cho MiniOS
+// NetworkStackSimulator.cs - Mô phỏng Network Stack cho MiniOS v4.2
 // Compile: csc NetworkStackSimulator.cs
 // hoặc: dotnet run NetworkStackSimulator.cs
 
@@ -110,6 +110,8 @@ namespace MiniOS.Network
         public uint RemoteIP { get; set; }
         public ushort RemotePort { get; set; }
         public string State { get; set; }
+        public uint SequenceNumber { get; set; }
+        public uint AckNumber { get; set; }
         
         public Socket(int id)
         {
@@ -244,37 +246,58 @@ namespace MiniOS.Network
             return true;
         }
         
+        public int PacketsSent { get; private set; }
+        public int PacketsReceived { get; private set; }
+        public long BytesSent { get; private set; }
+
+        private static readonly Random rng = new Random();
+
         private void SimulateTCPHandshake(Socket socket)
         {
             Console.WriteLine($"[TCP] Starting handshake for socket {socket.SocketID}");
             
+            uint clientIsn = (uint)rng.Next(1000, int.MaxValue);
+            uint serverIsn = (uint)rng.Next(1000, int.MaxValue);
+
             // SYN
             var syn = new TCPSegment
             {
                 SourcePort = socket.LocalPort,
                 DestinationPort = socket.RemotePort,
                 Flags = TCPSegment.SYN,
-                SequenceNumber = (uint)new Random().Next()
+                SequenceNumber = clientIsn
             };
+            PacketsSent++;
             Console.WriteLine($"[TCP] Sent: {syn}");
             
             Thread.Sleep(10);
             
-            // SYN-ACK (simulated)
-            Console.WriteLine($"[TCP] Received: SYN-ACK");
-            socket.State = "SYN_RECEIVED";
+            // SYN-ACK (simulated from remote peer)
+            var synAck = new TCPSegment
+            {
+                SourcePort = socket.RemotePort,
+                DestinationPort = socket.LocalPort,
+                Flags = TCPSegment.SYN | TCPSegment.ACK,
+                SequenceNumber = serverIsn,
+                AcknowledgmentNumber = clientIsn + 1
+            };
+            PacketsReceived++;
+            Console.WriteLine($"[TCP] Received: {synAck}");
             
             Thread.Sleep(10);
             
             // ACK
+            socket.SequenceNumber = clientIsn + 1;
+            socket.AckNumber = serverIsn + 1;
             var ack = new TCPSegment
             {
                 SourcePort = socket.LocalPort,
                 DestinationPort = socket.RemotePort,
                 Flags = TCPSegment.ACK,
-                SequenceNumber = syn.SequenceNumber + 1,
-                AcknowledgmentNumber = syn.SequenceNumber + 1
+                SequenceNumber = socket.SequenceNumber,
+                AcknowledgmentNumber = socket.AckNumber
             };
+            PacketsSent++;
             Console.WriteLine($"[TCP] Sent: {ack}");
             
             socket.State = "ESTABLISHED";
@@ -294,8 +317,13 @@ namespace MiniOS.Network
                 SourcePort = socket.LocalPort,
                 DestinationPort = socket.RemotePort,
                 Flags = TCPSegment.PSH | TCPSegment.ACK,
+                SequenceNumber = socket.SequenceNumber,
+                AcknowledgmentNumber = socket.AckNumber,
                 Data = data
             };
+            socket.SequenceNumber += (uint)data.Length;
+            PacketsSent++;
+            BytesSent += data.Length;
             
             Console.WriteLine($"[TCP] Sending {data.Length} bytes: {segment}");
         }
@@ -311,6 +339,9 @@ namespace MiniOS.Network
                 Flags = TCPSegment.FIN | TCPSegment.ACK
             };
             
+            fin.SequenceNumber = socket.SequenceNumber;
+            fin.AcknowledgmentNumber = socket.AckNumber;
+            PacketsSent++;
             Console.WriteLine($"[TCP] Closing connection: {fin}");
             
             Thread.Sleep(10);
@@ -349,7 +380,7 @@ namespace MiniOS.Network
                 if (iface.IsUp)
                 {
                     Console.WriteLine($"{IPPacket.IPToString(iface.IPAddress & iface.SubnetMask),-15} " +
-                                    $"{IPPacket.IPToString(0),-15} " +
+                                    $"{IPPacket.IPToString(iface.Gateway),-15} " +
                                     $"{IPPacket.IPToString(iface.SubnetMask),-15} {iface.Name}");
                 }
             }
@@ -371,7 +402,7 @@ namespace MiniOS.Network
         static void Main(string[] args)
         {
             Console.WriteLine("╔════════════════════════════════════════════════════════════╗");
-            Console.WriteLine("║       MiniOS Network Stack Simulator v1.0                  ║");
+            Console.WriteLine("║       MiniOS Network Stack Simulator v4.2                  ║");
             Console.WriteLine("╚════════════════════════════════════════════════════════════╝");
             Console.WriteLine();
             
@@ -417,8 +448,8 @@ namespace MiniOS.Network
             Console.WriteLine("\n=== Network Statistics ===");
             Console.WriteLine("Total Interfaces: 1");
             Console.WriteLine("Total Sockets: 1");
-            Console.WriteLine("Packets Sent: 4 (SYN, ACK, DATA, FIN)");
-            Console.WriteLine("Packets Received: 1 (SYN-ACK)");
+            Console.WriteLine($"Packets Sent: {netStack.PacketsSent} ({netStack.BytesSent} payload bytes)");
+            Console.WriteLine($"Packets Received: {netStack.PacketsReceived}");
             
             Console.WriteLine("\n[NET] Network stack demonstration complete!");
         }

@@ -1,4 +1,4 @@
-// FileSystemSimulator.java - Enhanced Filesystem cho MiniOS v2.0
+// FileSystemSimulator.java - Enhanced Filesystem cho MiniOS v4.2
 // Compile: javac FileSystemSimulator.java
 // Run: java FileSystemSimulator
 
@@ -221,6 +221,8 @@ public class FileSystemSimulator {
     private Superblock superblock;
     private int nextInodeNumber;
     private int nextBlockNumber;
+    private Deque<Integer> freeInodeList;
+    private Deque<Integer> freeBlockList;
     private int currentDirectory;
     private Set<Integer> openFiles;
     
@@ -235,6 +237,8 @@ public class FileSystemSimulator {
         superblock = new Superblock(MAX_INODES, MAX_BLOCKS, BLOCK_SIZE);
         nextInodeNumber = 0;
         nextBlockNumber = 0;
+        freeInodeList = new ArrayDeque<>();
+        freeBlockList = new ArrayDeque<>();
         currentDirectory = 0;
         openFiles = new HashSet<>();
         
@@ -242,45 +246,84 @@ public class FileSystemSimulator {
         createDirectory("/", -1);
     }
     
-    public int createDirectory(String name, int parentInode) {
+    private int allocInodeNumber() {
+        if (!freeInodeList.isEmpty()) {
+            return freeInodeList.pop();
+        }
         if (nextInodeNumber >= MAX_INODES) {
+            return -1;
+        }
+        return nextInodeNumber++;
+    }
+
+    private int allocBlockNumber() {
+        if (!freeBlockList.isEmpty()) {
+            return freeBlockList.pop();
+        }
+        if (nextBlockNumber >= MAX_BLOCKS) {
+            return -1;
+        }
+        return nextBlockNumber++;
+    }
+
+    private boolean hasDuplicateEntry(int parentInode, String name) {
+        List<DirectoryEntry> parentDir = directories.get(parentInode);
+        if (parentDir == null) return false;
+        for (DirectoryEntry entry : parentDir) {
+            if (entry.getName().equals(name)) return true;
+        }
+        return false;
+    }
+
+    public int createDirectory(String name, int parentInode) {
+        if (parentInode >= 0 && hasDuplicateEntry(parentInode, name)) {
+            System.err.println("Directory already exists: " + name);
+            return -1;
+        }
+        int ino = allocInodeNumber();
+        if (ino < 0) {
             System.err.println("Out of inodes!");
             return -1;
         }
         
-        Inode inode = new Inode(nextInodeNumber, name, true, parentInode);
-        inodeTable.put(nextInodeNumber, inode);
-        directories.put(nextInodeNumber, new ArrayList<>());
+        Inode inode = new Inode(ino, name, true, parentInode);
+        inodeTable.put(ino, inode);
+        directories.put(ino, new ArrayList<>());
         
         if (parentInode >= 0) {
             List<DirectoryEntry> parentDir = directories.get(parentInode);
             if (parentDir != null) {
-                parentDir.add(new DirectoryEntry(name, nextInodeNumber, true));
+                parentDir.add(new DirectoryEntry(name, ino, true));
                 inodeTable.get(parentInode).updateModifiedTime();
             }
         }
         
         superblock.allocateInode();
-        return nextInodeNumber++;
+        return ino;
     }
     
     public int createFile(String name, int parentInode) {
-        if (nextInodeNumber >= MAX_INODES) {
+        if (hasDuplicateEntry(parentInode, name)) {
+            System.err.println("File already exists: " + name);
+            return -1;
+        }
+        int ino = allocInodeNumber();
+        if (ino < 0) {
             System.err.println("Out of inodes!");
             return -1;
         }
         
-        Inode inode = new Inode(nextInodeNumber, name, false, parentInode);
-        inodeTable.put(nextInodeNumber, inode);
+        Inode inode = new Inode(ino, name, false, parentInode);
+        inodeTable.put(ino, inode);
         
         List<DirectoryEntry> parentDir = directories.get(parentInode);
         if (parentDir != null) {
-            parentDir.add(new DirectoryEntry(name, nextInodeNumber, false));
+            parentDir.add(new DirectoryEntry(name, ino, false));
             inodeTable.get(parentInode).updateModifiedTime();
         }
         
         superblock.allocateInode();
-        return nextInodeNumber++;
+        return ino;
     }
     
     public boolean writeFile(int inodeNumber, byte[] data) {
@@ -289,30 +332,36 @@ public class FileSystemSimulator {
             return false;
         }
         
-        // Clear existing blocks
+        int blocksNeeded = (data.length + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        int availableBlocks = superblock.getFreeBlocks() + inode.getDataBlocks().size();
+        if (blocksNeeded > availableBlocks) {
+            System.err.println("Out of disk space!");
+            return false;
+        }
+
+        // Clear existing blocks and return them to the free list
         for (int blockNum : inode.getDataBlocks()) {
             dataBlocks.remove(blockNum);
+            freeBlockList.push(blockNum);
             superblock.freeBlock();
         }
         inode.getDataBlocks().clear();
         
-        int blocksNeeded = (data.length + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        
         for (int i = 0; i < blocksNeeded; i++) {
-            if (nextBlockNumber >= MAX_BLOCKS) {
+            int blockNum = allocBlockNumber();
+            if (blockNum < 0) {
                 System.err.println("Out of disk space!");
                 return false;
             }
             
-            DataBlock block = new DataBlock(nextBlockNumber);
+            DataBlock block = new DataBlock(blockNum);
             int offset = i * BLOCK_SIZE;
             int length = Math.min(BLOCK_SIZE, data.length - offset);
             block.writeData(data, offset, length);
             
-            dataBlocks.put(nextBlockNumber, block);
-            inode.addDataBlock(nextBlockNumber);
+            dataBlocks.put(blockNum, block);
+            inode.addDataBlock(blockNum);
             superblock.allocateBlock();
-            nextBlockNumber++;
         }
         
         inode.setFileSize(data.length);
@@ -358,6 +407,10 @@ public class FileSystemSimulator {
     }
     
     public boolean deleteFile(int inodeNumber) {
+        if (inodeNumber == 0) {
+            System.err.println("Cannot delete root directory!");
+            return false;
+        }
         Inode inode = inodeTable.get(inodeNumber);
         if (inode == null) {
             return false;
@@ -374,6 +427,7 @@ public class FileSystemSimulator {
             // Free data blocks
             for (int blockNum : inode.getDataBlocks()) {
                 dataBlocks.remove(blockNum);
+                freeBlockList.push(blockNum);
                 superblock.freeBlock();
             }
         }
@@ -388,6 +442,7 @@ public class FileSystemSimulator {
         }
         
         inodeTable.remove(inodeNumber);
+        freeInodeList.push(inodeNumber);
         superblock.freeInode();
         return true;
     }
@@ -507,13 +562,14 @@ public class FileSystemSimulator {
         
         dataBlocks = newBlocks;
         nextBlockNumber = newBlockNum;
+        freeBlockList.clear();
         System.out.println("[FS] Defragmentation complete. Blocks compacted from scattered to " + newBlockNum);
     }
     
     // Main test method
     public static void main(String[] args) {
         System.out.println("╔════════════════════════════════════════════════════════════╗");
-        System.out.println("║        MiniOS Filesystem Simulator v2.0 Enhanced          ║");
+        System.out.println("║        MiniOS Filesystem Simulator v4.2 Enhanced          ║");
         System.out.println("╚════════════════════════════════════════════════════════════╝");
         System.out.println();
         
@@ -536,7 +592,7 @@ public class FileSystemSimulator {
         // Create files
         System.out.println("[FS] Creating files...");
         int readme = fs.createFile("README.md", 0);
-        String readmeContent = "# MiniOS v2.0\n\nWelcome to MiniOS Enhanced!\n\n" +
+        String readmeContent = "# MiniOS v4.2\n\nWelcome to MiniOS Enhanced!\n\n" +
                               "This is an advanced educational operating system.\n\n" +
                               "Features:\n- Memory Management\n- Process Scheduling\n" +
                               "- Filesystem\n- Network Stack\n";

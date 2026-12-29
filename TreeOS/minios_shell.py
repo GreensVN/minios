@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MiniOS Enhanced System Monitor and Shell v2.0
+MiniOS Enhanced System Monitor and Shell v4.2
 Công cụ giám sát và quản lý hệ thống nâng cao cho MiniOS
 """
 
@@ -142,7 +142,7 @@ class SystemMonitor:
         # Header
         print(Colors.CYAN + Colors.BOLD)
         print("╔" + "═" * 78 + "╗")
-        print("║" + " " * 25 + "MiniOS System Monitor v2.0" + " " * 27 + "║")
+        print("║" + " " * 25 + "MiniOS System Monitor v4.2" + " " * 27 + "║")
         print("╚" + "═" * 78 + "╝")
         print(Colors.RESET)
         
@@ -385,6 +385,60 @@ class FilesystemManager:
             return True
         return False
 
+    def read_file(self, path):
+        """Read file content"""
+        node = self.get_node(self.resolve(path))
+        if node and node['type'] == 'file':
+            return node.get('content', '')
+        return None
+
+    def write_file(self, path, content):
+        """Write content to file (create if missing)"""
+        target = self.resolve(path)
+        if target == '/':
+            return False
+        parent_path, _, name = target.rpartition('/')
+        parent = self.get_node(parent_path or '/')
+        if not parent or parent['type'] != 'dir' or not name:
+            return False
+        existing = parent['children'].get(name)
+        if existing and existing['type'] == 'dir':
+            return False
+        parent['children'][name] = {'type': 'file', 'size': len(content.encode('utf-8')), 'content': content}
+        return True
+
+    def rm(self, path, recursive=False):
+        """Remove file or empty directory (or recursive if requested)"""
+        target = self.resolve(path)
+        if target == '/':
+            return False, "cannot remove root '/'"
+        parent_path, _, name = target.rpartition('/')
+        parent = self.get_node(parent_path or '/')
+        if not parent or name not in parent['children']:
+            return False, f"no such file or directory: {path}"
+        node = parent['children'][name]
+        if node['type'] == 'dir' and node['children'] and not recursive:
+            return False, f"directory not empty (use rm -r {path})"
+        del parent['children'][name]
+        return True, None
+
+    def find(self, pattern, start_path=None):
+        """Find files/dirs matching substring pattern"""
+        base = self.resolve(start_path)
+        node = self.get_node(base)
+        if not node or node['type'] != 'dir':
+            return []
+        matches = []
+        def walk(cur, cur_path):
+            for name, child in sorted(cur['children'].items()):
+                full = f"{cur_path.rstrip('/')}/{name}"
+                if pattern.lower() in name.lower():
+                    matches.append((full, child['type']))
+                if child['type'] == 'dir':
+                    walk(child, full)
+        walk(node, base)
+        return matches
+
 # ========== MiniOS Shell ==========
 class MiniOSShell:
     """Enhanced shell với nhiều tính năng"""
@@ -399,6 +453,13 @@ class MiniOSShell:
             'll': 'ls -l',
             'la': 'ls -a',
             'cls': 'clear'
+        }
+        self.env = {
+            'USER': 'root',
+            'HOME': '/home',
+            'SHELL': '/bin/minios_shell',
+            'OS': 'MiniOS v4.2.0',
+            'PATH': '/bin:/usr/bin',
         }
         
         # Khởi tạo processes mẫu
@@ -422,7 +483,7 @@ class MiniOSShell:
 ║     ██║ ╚═╝ ██║██║██║ ╚████║██║    ╚██████╔╝███████║                     ║
 ║     ╚═╝     ╚═╝╚═╝╚═╝  ╚═══╝╚═╝     ╚═════╝ ╚══════╝                     ║
 ║                                                                            ║
-║                  Enhanced Shell v2.0 - All Systems Online                 ║
+║                  Enhanced Shell v4.2 - All Systems Online                 ║
 ║                                                                            ║
 ╚════════════════════════════════════════════════════════════════════════════╝
 {Colors.RESET}
@@ -464,9 +525,16 @@ Type {Colors.YELLOW}'help'{Colors.RESET} for available commands or {Colors.YELLO
                 ('cd <dir>', 'Change directory'),
                 ('mkdir <name>', 'Create directory'),
                 ('touch <name>', 'Create file'),
+                ('cat <file>', 'Display file contents'),
+                ('write <file> <txt>', 'Write text to a file'),
+                ('rm [-r] <path>', 'Remove file or directory'),
+                ('find <name>', 'Search files and directories'),
                 ('tree', 'Show directory tree'),
             ],
             'Utilities': [
+                ('tutorial', 'Show quick-start tutorial'),
+                ('calc <expr>', 'Evaluate safe math expression'),
+                ('env [K=V]', 'Show or set environment variables'),
                 ('clear', 'Clear screen'),
                 ('history', 'Show command history'),
                 ('alias', 'Show/set aliases'),
@@ -516,11 +584,11 @@ Type {Colors.YELLOW}'help'{Colors.RESET} for available commands or {Colors.YELLO
         disk = self.monitor.get_disk_info()
         
         print(f"\n{Colors.CYAN}{Colors.BOLD}╔═══════════════════════════════════════════════════════════╗")
-        print("║           MiniOS System Information v2.0                  ║")
+        print("║           MiniOS System Information v4.2                  ║")
         print(f"╚═══════════════════════════════════════════════════════════╝{Colors.RESET}")
-        print(f"\n{Colors.BOLD}OS:{Colors.RESET}           MiniOS v2.0 Enhanced")
+        print(f"\n{Colors.BOLD}OS:{Colors.RESET}           MiniOS v4.2.0 Enhanced")
         print(f"{Colors.BOLD}Architecture:{Colors.RESET} x86 (32-bit)")
-        print(f"{Colors.BOLD}Kernel:{Colors.RESET}       1.0.0-enhanced")
+        print(f"{Colors.BOLD}Kernel:{Colors.RESET}       4.2.0-enhanced")
         print(f"{Colors.BOLD}Build Date:{Colors.RESET}   {datetime.now().strftime('%Y-%m-%d')}")
         print(f"{Colors.BOLD}Uptime:{Colors.RESET}       {self.monitor.get_uptime()}")
         print(f"{Colors.BOLD}Processes:{Colors.RESET}    {self.process_manager.get_process_count()}")
@@ -548,7 +616,7 @@ Type {Colors.YELLOW}'help'{Colors.RESET} for available commands or {Colors.YELLO
     
     def cmd_about(self, args):
         """About"""
-        print(f"\n{Colors.CYAN}{Colors.BOLD}MiniOS Shell v2.0{Colors.RESET} - host-side simulator of the MiniOS command shell.")
+        print(f"\n{Colors.CYAN}{Colors.BOLD}MiniOS Shell v4.2{Colors.RESET} - host-side simulator of the MiniOS command shell.")
         print("The real kernel lives in Kernel.c; build it with 'make' and run 'make run'.\n")
     
     def cmd_date(self, args):
@@ -557,7 +625,7 @@ Type {Colors.YELLOW}'help'{Colors.RESET} for available commands or {Colors.YELLO
     
     def cmd_uname(self, args):
         """uname"""
-        print("MiniOS 4.1.0 i686 MiniOS-Shell" if args and args[0] == '-a' else "MiniOS")
+        print("MiniOS 4.2.0 i686 MiniOS-Shell" if args and args[0] == '-a' else "MiniOS")
     
     def cmd_kill(self, args):
         """Kill process"""
@@ -637,6 +705,104 @@ Type {Colors.YELLOW}'help'{Colors.RESET} for available commands or {Colors.YELLO
         if not args or not self.fs_manager.touch(args[0]):
             print(f"{Colors.RED}touch: cannot create file{Colors.RESET}")
     
+    def cmd_tutorial(self, args):
+        """Quick-start tutorial"""
+        print(f"\n{Colors.CYAN}{Colors.BOLD}=== MiniOS Shell Quick-Start Tutorial ==={Colors.RESET}")
+        print(f"  1. {Colors.GREEN}Explore files:{Colors.RESET}  ls, cd /etc, cat config.sys, tree")
+        print(f"  2. {Colors.GREEN}Create & edit:{Colors.RESET}  mkdir /home/demo, write /home/demo/hi.txt Hello MiniOS, cat /home/demo/hi.txt")
+        print(f"  3. {Colors.GREEN}Processes:{Colors.RESET}      ps, top, start worker 4, suspend 5, resume 5, kill 5")
+        print(f"  4. {Colors.GREEN}System stats:{Colors.RESET}   info, meminfo, diskinfo, cpu, netstat, uptime")
+        print(f"  5. {Colors.GREEN}Utilities:{Colors.RESET}      calc (2+3)*4, env, alias, history\n")
+
+    def cmd_cat(self, args):
+        """Display file contents"""
+        if not args:
+            print(f"{Colors.RED}Usage: cat <file>{Colors.RESET}")
+            return
+        content = self.fs_manager.read_file(args[0])
+        if content is None:
+            print(f"{Colors.RED}cat: no such file: {args[0]}{Colors.RESET}")
+            return
+        print(content, end='' if content.endswith('\n') else '\n')
+
+    def cmd_write(self, args):
+        """Write text to a file"""
+        if len(args) < 2:
+            print(f"{Colors.RED}Usage: write <file> <text>{Colors.RESET}")
+            return
+        path, text = args[0], ' '.join(args[1:]) + '\n'
+        if not self.fs_manager.write_file(path, text):
+            print(f"{Colors.RED}write: cannot write to {path}{Colors.RESET}")
+        else:
+            print(f"Wrote {len(text)} bytes to {self.fs_manager.resolve(path)}")
+
+    def cmd_rm(self, args):
+        """Remove file or directory"""
+        recursive = False
+        targets = []
+        for a in args:
+            if a in ('-r', '-rf', '-fr'):
+                recursive = True
+            else:
+                targets.append(a)
+        if not targets:
+            print(f"{Colors.RED}Usage: rm [-r] <path>{Colors.RESET}")
+            return
+        for t in targets:
+            ok, err = self.fs_manager.rm(t, recursive=recursive)
+            if not ok:
+                print(f"{Colors.RED}rm: {err}{Colors.RESET}")
+
+    def cmd_find(self, args):
+        """Search files and directories"""
+        if not args:
+            print(f"{Colors.RED}Usage: find <pattern> [path]{Colors.RESET}")
+            return
+        pattern = args[0]
+        start = args[1] if len(args) > 1 else None
+        hits = self.fs_manager.find(pattern, start)
+        if not hits:
+            print(f"No matches for '{pattern}'")
+            return
+        for path, typ in hits:
+            print(f"{'📁' if typ == 'dir' else '📄'}  {path}")
+
+    def cmd_calc(self, args):
+        """Safe arithmetic calculator"""
+        if not args:
+            print(f"{Colors.RED}Usage: calc <expression>{Colors.RESET}")
+            return
+        import ast, operator
+        expr = ' '.join(args)
+        ops = {
+            ast.Add: operator.add, ast.Sub: operator.sub,
+            ast.Mult: operator.mul, ast.Div: operator.truediv,
+            ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod,
+            ast.Pow: operator.pow, ast.USub: operator.neg, ast.UAdd: operator.pos,
+        }
+        def eval_node(node):
+            if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+                return node.value
+            if isinstance(node, ast.BinOp) and type(node.op) in ops:
+                return ops[type(node.op)](eval_node(node.left), eval_node(node.right))
+            if isinstance(node, ast.UnaryOp) and type(node.op) in ops:
+                return ops[type(node.op)](eval_node(node.operand))
+            raise ValueError("unsupported expression")
+        try:
+            res = eval_node(ast.parse(expr, mode='eval').body)
+            print(f"{expr} = {res}")
+        except Exception as e:
+            print(f"{Colors.RED}calc: {e}{Colors.RESET}")
+
+    def cmd_env(self, args):
+        """Show or set environment variables"""
+        if args and '=' in args[0]:
+            k, _, v = ' '.join(args).partition('=')
+            self.env[k.strip()] = v.strip()
+        else:
+            for k, v in sorted(self.env.items()):
+                print(f"{k}={v}")
+
     def cmd_tree(self, args):
         """Directory tree"""
         path = args[0] if args else None
