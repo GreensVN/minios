@@ -109,6 +109,7 @@ IRQ 15, 47          ; secondary ATA
     mov es, ax
     mov fs, ax
     mov gs, ax
+    cld                                 ; SysV i386 ABI requires DF=0 on C entry
 %endmacro
 
 %macro RESTORE_CONTEXT 0

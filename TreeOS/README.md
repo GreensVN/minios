@@ -1,4 +1,4 @@
-# MiniOS (TreeOS) v4.3 — a small educational x86 operating system
+# MiniOS (TreeOS) v4.4 — a small educational x86 operating system
 
 MiniOS is a from-scratch 32-bit x86 kernel written in C and NASM assembly, small
 enough to read in an afternoon but complete enough to *actually boot*: it has its
@@ -41,7 +41,7 @@ your toolchain can produce 32-bit code first.
 ### What you should see
 
 ```
-MiniOS v4.3.0 - 32-bit protected mode kernel
+MiniOS v4.4.0 - 32-bit protected mode kernel
 [BOOT] MiniOS bootloader, magic 0x4d494e49
 [MEM ] 639 KiB low, 261120 KiB high, 5 E820 entries, top 0x10000000
 [KRNL] 0x00100000 - 0x00112000 (72 KiB)
@@ -81,10 +81,13 @@ a background kernel thread — proof that preemption works while you type.
 | `date` | CMOS real-time clock |
 | `drivers` | drivers registered with the C++ driver manager |
 | `disk [lba]` | identify the ATA disk and hex-dump one sector (`disk 0` shows the boot sector, `disk 8` the kernel header) |
-| `version`, `uname` | print kernel version (`MiniOS v4.3.0`) |
+| `version`, `uname` | print kernel version (`MiniOS v4.4.0`) |
 | `history` | show recent shell commands (up to 8 entries) |
 | `calc <expr>` | integer calculator (`+ - * / %`, parentheses, `0x` hex) |
 | `hexdump <addr> [len]` | hex/ASCII dump of physical RAM within detected bounds |
+| `sysinfo` | compact system overview (CPU, RAM, heap, frames, uptime, drivers) |
+| `bench` | heap alloc/free and `fast_memcpy` micro-benchmark |
+| `beep [hz] [ms]` | play a tone on the PC speaker via PIT channel 2 |
 | `echo <text>` | print text |
 | `color <fg> [bg]` | change the console colours (0–15) |
 | `alloc <bytes>`, `heaptest` | exercise `kmalloc`/`kfree`; `heaptest` runs a self-check |
@@ -141,7 +144,7 @@ The kernel header at the start of the image:
 |---|---|
 | +0 | `jmp` to entry |
 | +8 | magic `0xDEADBEEF` |
-| +12 | version `0x00040300` (4.3.0) |
+| +12 | version `0x00040400` (4.4.0) |
 | +16 | end of the loaded image (`_load_end`) |
 | +20 | end of BSS (`_bss_end`) |
 | +24 | Multiboot 1 header |

@@ -33,7 +33,7 @@ _start:
     jmp _start32
     times 8-($-$$) db 0
     dd 0xDEADBEEF                       ; +8  kernel magic
-    dd 0x00040300                       ; +12 version 4.3.0
+    dd 0x00040400                       ; +12 version 4.4.0
     dd _load_end                        ; +16 end of file image
     dd _bss_end                         ; +20 end of memory image
 

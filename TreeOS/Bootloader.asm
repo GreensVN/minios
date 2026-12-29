@@ -617,7 +617,7 @@ boot_info:
 
 msg_banner      db 13, 10
                 db '  +----------------------------------------+', 13, 10
-                db '  |   MiniOS v4.3  -  two-stage bootloader  |', 13, 10
+                db '  |   MiniOS v4.4  -  two-stage bootloader  |', 13, 10
                 db '  +----------------------------------------+', 13, 10, 0
 msg_a20         db '  A20 line ........ ', 0
 msg_memory      db '  Memory .......... ', 0

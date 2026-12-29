@@ -32,11 +32,14 @@ import sys
 _TYPES = {
     "void": "void",
     "char": "char", "signed char": "i8", "unsigned char": "u8",
-    "short": "i16", "short int": "i16", "unsigned short": "u16",
+    "short": "i16", "short int": "i16", "signed short": "i16", "signed short int": "i16",
+    "unsigned short": "u16", "unsigned short int": "u16",
     "int": "int", "signed": "int", "signed int": "int",
     "unsigned": "u32", "unsigned int": "u32",
-    "long": "i64", "long int": "i64", "unsigned long": "u64",
-    "long long": "i64", "unsigned long long": "u64",
+    "long": "i64", "long int": "i64", "signed long": "i64", "signed long int": "i64",
+    "unsigned long": "u64", "unsigned long int": "u64",
+    "long long": "i64", "long long int": "i64", "signed long long": "i64", "signed long long int": "i64",
+    "unsigned long long": "u64", "unsigned long long int": "u64",
     "float": "f32", "double": "f64",
     "size_t": "usize", "ssize_t": "isize", "ptrdiff_t": "isize",
     "int8_t": "i8", "int16_t": "i16", "int32_t": "i32", "int64_t": "i64",
@@ -48,6 +51,13 @@ _TYPES = {
 _SKIP_QUALS = ("const", "volatile", "restrict", "register", "extern",
                "static", "inline", "__restrict", "__restrict__", "struct",
                "enum", "union")
+
+_G_KEYWORDS = {
+    "fn", "let", "mut", "const", "if", "else", "while", "for", "in", "loop",
+    "break", "continue", "return", "match", "struct", "enum", "trait", "impl",
+    "type", "pub", "mod", "use", "import", "extern", "as", "ref", "self",
+    "true", "false", "null", "unsafe", "asm", "defer", "comptime",
+}
 
 
 def c_to_g(ctype: str):
@@ -84,7 +94,7 @@ def parse_header(text):
     # bỏ chú thích và chỉ thị tiền xử lý (không phải bộ tiền xử lý thật)
     text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
     text = re.sub(r"//[^\n]*", " ", text)
-    text = re.sub(r"^\s*#.*?(?<!\\)$", " ", text, flags=re.M)
+    text = re.sub(r"^\s*#(?:\\\r?\n|[^\n])*", " ", text, flags=re.M)
 
     out, skipped = [], []
     for m in _FN.finditer(text):
@@ -123,6 +133,8 @@ def parse_header(text):
                     break
                 if not nm or nm in _SKIP_QUALS or c_to_g(nm) is not None:
                     nm = f"a{i}"
+                elif nm in _G_KEYWORDS:
+                    nm = f"p_{nm}"
                 params.append(f"{nm}: {g}")
         if bad:
             skipped.append((name, bad))

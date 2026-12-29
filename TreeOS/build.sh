@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  build.sh - one-shot build / run helper for MiniOS v4.3
+#  build.sh - one-shot build / run helper for MiniOS v4.4
 #
 #     ./build.sh            build output/minios.img
 #     ./build.sh run        build and boot in QEMU (graphical)

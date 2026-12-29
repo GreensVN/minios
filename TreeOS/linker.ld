@@ -1,4 +1,4 @@
-/* linker.ld - MiniOS v4.3 kernel layout
+/* linker.ld - MiniOS v4.4 kernel layout
  *
  * The kernel is linked at 1 MiB.  Both boot paths place it there:
  *   - Bootloader.asm copies kernel.bin (flat) to 0x00100000

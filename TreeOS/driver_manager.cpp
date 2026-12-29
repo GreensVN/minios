@@ -138,7 +138,7 @@ class ATADriver : public Driver {
     bool waitDRQ() {
         for (int i = 0; i < 1000000; i++) {
             uint8_t s = PortIO::inb(IO + 7);
-            if (s & 0x01) return false;             // ERR
+            if (s & 0x21) return false;             // ERR or DF (Device Fault)
             if (s & 0x08) return true;              // DRQ
         }
         return false;
@@ -170,16 +170,16 @@ public:
         if (PortIO::inb(IO + 4) || PortIO::inb(IO + 5)) return false;  // not ATA (ATAPI/SATA)
         if (!waitDRQ()) return false;
 
-        uint16_t id[256];
-        for (int i = 0; i < 256; i++) id[i] = PortIO::inw(IO);
+        uint16_t ident[256];
+        for (int i = 0; i < 256; i++) ident[i] = PortIO::inw(IO);
 
         for (int i = 0; i < 20; i++) {              // model string is byte-swapped
-            model[i * 2]     = static_cast<char>(id[27 + i] >> 8);
-            model[i * 2 + 1] = static_cast<char>(id[27 + i] & 0xFF);
+            model[i * 2]     = static_cast<char>(ident[27 + i] >> 8);
+            model[i * 2 + 1] = static_cast<char>(ident[27 + i] & 0xFF);
         }
         model[40] = 0;
         for (int i = 39; i >= 0 && model[i] == ' '; i--) model[i] = 0;
-        sectorCount = (static_cast<uint32_t>(id[61]) << 16) | id[60];
+        sectorCount = (static_cast<uint32_t>(ident[61]) << 16) | ident[60];
         if (sectorCount == 0) return false;
         initialized = true;
         return true;
@@ -189,8 +189,11 @@ public:
         if (!initialized || !buf || lba >= sectorCount || lba >= 0x10000000u || !waitNotBusy()) return false;
         setupLBA(lba, 0x20);
         if (!waitNotBusy() || !waitDRQ()) return false;
-        uint16_t *w = reinterpret_cast<uint16_t *>(buf);
-        for (int i = 0; i < 256; i++) w[i] = PortIO::inw(IO);
+        for (int i = 0; i < 256; i++) {
+            uint16_t w = PortIO::inw(IO);
+            buf[i * 2]     = static_cast<uint8_t>(w & 0xFF);
+            buf[i * 2 + 1] = static_cast<uint8_t>(w >> 8);
+        }
         delay400ns();
         return true;
     }
@@ -199,8 +202,12 @@ public:
         if (!initialized || !buf || lba >= sectorCount || lba >= 0x10000000u || !waitNotBusy()) return false;
         setupLBA(lba, 0x30);
         if (!waitNotBusy() || !waitDRQ()) return false;
-        const uint16_t *w = reinterpret_cast<const uint16_t *>(buf);
-        for (int i = 0; i < 256; i++) { PortIO::outw(IO, w[i]); asm volatile("jmp 1f\n1:"); }
+        for (int i = 0; i < 256; i++) {
+            uint16_t w = static_cast<uint16_t>(buf[i * 2]) |
+                         (static_cast<uint16_t>(buf[i * 2 + 1]) << 8);
+            PortIO::outw(IO, w);
+            asm volatile("jmp 1f\n1:");
+        }
         PortIO::outb(IO + 7, 0xE7);                  // flush cache
         return waitNotBusy();
     }

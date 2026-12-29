@@ -1,5 +1,5 @@
 ================================================================================
-  MiniOS v4.3 - Build & Run Guide / Quick Reference Card
+  MiniOS v4.4 - Build & Run Guide / Quick Reference Card
 ================================================================================
 
 1. TOOLCHAIN
@@ -68,7 +68,8 @@
   heaptest             spawn [n]            kill <pid>       syscall
   sleep <ms>           bp                   crash            ud
   version / uname      history              calc <expr>      hexdump <addr> [len]
-  reboot               halt
+  sysinfo              bench                beep [hz] [ms]   reboot
+  halt
 
 5. TROUBLESHOOTING
 --------------------------------------------------------------------------------

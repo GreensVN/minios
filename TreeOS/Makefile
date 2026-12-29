@@ -1,5 +1,5 @@
 # =============================================================================
-#  Makefile - MiniOS v4.3
+#  Makefile - MiniOS v4.4
 #
 #  make            build bootloader + kernel + disk image (output/minios.img)
 #  make run        boot the image in QEMU
@@ -26,8 +26,8 @@ ASMFLAGS_ELF := -f elf32
 COMMONFLAGS := -m32 -ffreestanding -fno-pie -fno-pic -fno-stack-protector \
             -fno-builtin -nostdlib -fno-common -fno-strict-aliasing \
             -fno-asynchronous-unwind-tables -mno-red-zone -mno-mmx -mno-sse -mno-sse2 \
-            -O2 -Wall -Wextra -MMD -MP
-CFLAGS   := $(COMMONFLAGS) -std=gnu11
+            -O2 -Wall -Wextra -Wshadow -Wundef -MMD -MP
+CFLAGS   := $(COMMONFLAGS) -std=gnu11 -Wstrict-prototypes
 CXXFLAGS := $(COMMONFLAGS) -std=gnu++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics \
             -fno-use-cxa-atexit -Wno-sized-deallocation
 LDFLAGS  := -m elf_i386 -nostdlib -T linker.ld --no-warn-rwx-segments -z noexecstack
@@ -100,7 +100,7 @@ $(DISK_IMAGE): $(BOOT_BIN) $(KERNEL_BIN) | $(OUT)
 # ---------------------------------------------------------------- ISO --------
 $(ISO)/boot/grub/grub.cfg:
 	@mkdir -p $(dir $@)
-	@printf 'set timeout=3\nset default=0\nmenuentry "MiniOS v4.3" {\n    multiboot /boot/kernel.elf\n    boot\n}\n' > $@
+	@printf 'set timeout=3\nset default=0\nmenuentry "MiniOS v4.4" {\n    multiboot /boot/kernel.elf\n    boot\n}\n' > $@
 
 .PHONY: iso
 iso: $(ISO_IMAGE)
@@ -133,6 +133,8 @@ test: $(DISK_IMAGE)
 	@sz=$$(stat -c %s $(BOOT_BIN)); [ "$$sz" = 4096 ] && printf "$(GREEN)[ok ]$(NC) bootloader is 4096 bytes\n" || { printf "$(RED)[!!]$(NC) bootloader size $$sz\n"; exit 1; }
 	@magic=$$(od -An -tx4 -j8 -N4 $(KERNEL_BIN) | tr -d ' \n'); \
 	 [ "$$magic" = "deadbeef" ] && printf "$(GREEN)[ok ]$(NC) kernel magic\n" || { printf "$(RED)[!!]$(NC) kernel magic $$magic\n"; exit 1; }
+	@ver=$$(od -An -tx4 -j12 -N4 $(KERNEL_BIN) | tr -d ' \n'); \
+	 [ "$$ver" = "00040400" ] && printf "$(GREEN)[ok ]$(NC) kernel version v4.4.0\n" || { printf "$(RED)[!!]$(NC) kernel version $$ver\n"; exit 1; }
 	@mb=$$(od -An -tx4 -j24 -N4 $(KERNEL_BIN) | tr -d ' \n'); \
 	 [ "$$mb" = "1badb002" ] && printf "$(GREEN)[ok ]$(NC) multiboot header\n" || { printf "$(RED)[!!]$(NC) multiboot header $$mb\n"; exit 1; }
 	@sz=$$(stat -c %s $(KERNEL_BIN)); [ $$sz -le 458752 ] && printf "$(GREEN)[ok ]$(NC) kernel fits the loader window (%s bytes)\n" $$sz || { printf "$(RED)[!!]$(NC) kernel too big\n"; exit 1; }
