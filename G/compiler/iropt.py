@@ -207,7 +207,7 @@ def mem2reg(f: I.Func, st: Stats):
                 have = cur.get(ins.args[0].name)
                 # CHỈ thay khi kiểu KHỚP: 'load : i64' của một ô chứa giá trị
                 # u32 mang theo phép mở rộng dấu mà backend sẽ sinh; bỏ ô nhớ
-                # đi thì phép đó biến mất ('-w' với w:u32 in 4294967295 thay
+                # đi thì phép đó biến mất ('-w' với w:u32 in ra 4294967295 thay
                 # vì -1).
                 if have is not None:
                     _replace_uses(f, ins.dst.name, have)
@@ -293,8 +293,13 @@ def copy_prop(f: I.Func, st: Stats):
 def _same_type(a, b):
     if a is None or b is None:
         return False
-    return (a.kind == b.kind and a.name == b.name and a.bits == b.bits
-            and a.signed == b.signed)
+    if (a.kind != b.kind or a.name != b.name or a.bits != b.bits
+            or a.signed != b.signed or a.n != b.n
+            or getattr(a, "mutable_slice", False) != getattr(b, "mutable_slice", False)):
+        return False
+    if a.elem is not None or b.elem is not None:
+        return _same_type(a.elem, b.elem)
+    return True
 
 
 def dce(f: I.Func, st: Stats):

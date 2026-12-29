@@ -29,6 +29,7 @@ use-after-free và vượt biên bị BẮT thay vì trở thành hành vi khôn
 một lợi ích phụ đáng kể so với chạy mã C.
 """
 
+import math
 import sys
 
 from . import ir as I
@@ -117,8 +118,7 @@ class StructVal:
 
     def copy(self):
         return StructVal(self.name,
-                         {k: (v.copy() if isinstance(v, StructVal) else v)
-                          for k, v in self.fields.items()})
+                         {k: _copy_field(v) for k, v in self.fields.items()})
 
 
 class _Ret(Exception):
@@ -141,12 +141,23 @@ class Interp:
         self.globals = {}
         self.steps = 0
         self._depth = 0
+        self._test_pass = 0
+        self._test_fail = 0
+        self._tsc = 1000
+        self._stdin_tokens = None
 
     # ------------------------------------------------------------------
     def run(self, entry="main"):
         for g in self.mod.globals:
-            self.globals[g.name] = Cell(1, f"global {g.name}")
-            self.globals[g.name].data[0] = self._init_value(g)
+            if g.type is not None and g.type.kind == "array" and isinstance(g.type.n, int):
+                c = self._flat_array(g.type)
+                c.note = f"arr global {g.name}"
+                if isinstance(g.init, list):
+                    self._fill_flat(c, 0, g.type, g.init)
+                self.globals[g.name] = c
+            else:
+                self.globals[g.name] = Cell(1, f"global {g.name}")
+                self.globals[g.name].data[0] = self._init_value(g)
         ctor = self.funcs.get("_g_init_globals")
         if ctor is not None and ctor.blocks:
             self.call(ctor, [])
@@ -165,6 +176,14 @@ class Interp:
         if g.init is not None:
             return self._const(g.init)
         return self._zero(g.type)
+
+    def _fill_flat(self, cell, offset, ty, items):
+        stride = self._flat_len(ty.elem) if (ty is not None and ty.kind == "array") else 1
+        for i, v in enumerate(items):
+            if isinstance(v, list):
+                self._fill_flat(cell, offset + i * stride, ty.elem, v)
+            elif offset + i * stride < len(cell.data):
+                cell.data[offset + i * stride] = self._const(v)
 
     def _zero(self, ty):
         if ty is None:
@@ -377,7 +396,8 @@ class Interp:
             # không lần đọc sau sẽ lấy ra Ptr chứ không phải phần tử.
             pt = ins.args[0].type
             if (isinstance(v, Ptr) and pt is not None and pt.kind == "ptr"
-                    and pt.elem is not None and pt.elem.kind == "array"):
+                    and pt.elem is not None and pt.elem.kind == "array"
+                    and isinstance(pt.elem.n, int)):
                 self._copy_into(p, v)
                 return
             p.store(v.copy() if isinstance(v, StructVal) else v)
@@ -404,8 +424,20 @@ class Interp:
             # Trường MẢNG của struct: ô trường giữ Ptr tới vùng mảng.
             if isinstance(base, _FieldPtr):
                 inner = base.load()
-                if isinstance(inner, Ptr):
+                if isinstance(inner, (Ptr, str, Slice)):
                     base = inner
+            # Tham số mảng không cỡ ([]T): alloca : *[]T giữ Ptr tới vùng mảng.
+            a0t = ins.args[0].type
+            if (isinstance(base, Ptr) and not isinstance(base, (_FieldPtr, _ByteViewPtr, _StrBytePtr))
+                    and a0t is not None and a0t.kind == "ptr"
+                    and a0t.elem is not None and a0t.elem.kind == "array"
+                    and not isinstance(a0t.elem.n, int)):
+                inner = base.load()
+                if isinstance(inner, (Ptr, str, Slice)):
+                    base = inner
+            if isinstance(base, str):
+                env[d] = _StrBytePtr(base, idx)
+                return
             rt = ins.type
             if (rt is not None and rt.kind == "ptr" and rt.elem is not None
                     and rt.elem.kind == "array" and isinstance(rt.elem.n, int)):
@@ -483,7 +515,7 @@ class Interp:
             return
         if op in ("cast", "bitcast"):
             env[d] = self._cast(self.val(ins.args[0], env), ins.type,
-                                ins.extra.get("to_c"))
+                                ins.extra.get("to_c"), ins.args[0].type)
             return
         if op == "call":
             env[d] = self.do_call(ins, env)
@@ -550,9 +582,16 @@ class Interp:
             v -= 1 << bits
         return v
 
-    def _cast(self, v, ty, to_c=None):
+    def _cast(self, v, ty, to_c=None, src_ty=None):
         if ty is None:
             return v
+        if (ty.kind == "ptr" and ty.elem is not None
+                and ty.elem.kind == "int" and ty.elem.bits == 8
+                and isinstance(v, Ptr) and not isinstance(v, (_ByteViewPtr, _StrBytePtr))):
+            if (src_ty is not None and src_ty.kind == "ptr"
+                    and src_ty.elem is not None and src_ty.elem.kind == "int"
+                    and (src_ty.elem.bits or 32) > 8):
+                return _ByteViewPtr(v, 0, src_ty.elem.bits or 32, ty.elem.signed)
         if ty.kind == "float":
             return float(self._num(v))
         if ty.kind == "bool":
@@ -651,9 +690,9 @@ class Interp:
         if name and name.startswith("_g_eq_"):
             return _deep_eq(a[0], a[1])
         if name == "g_str_upper":
-            return _s(a[0]).upper()
+            return "".join(c.upper() if "a" <= c <= "z" else c for c in _s(a[0]))
         if name == "g_str_lower":
-            return _s(a[0]).lower()
+            return "".join(c.lower() if "A" <= c <= "Z" else c for c in _s(a[0]))
         if name == "g_str_trim":
             return _s(a[0]).strip()
         if name == "g_str_concat":
@@ -675,9 +714,95 @@ class Interp:
         if name == "strcmp":
             x, y = _s(a[0]), _s(a[1])
             return (x > y) - (x < y)
-        if name in ("g_center", "g_fmt1"):
-            raise InterpError(f"chưa mô phỏng '{name}'")
+        if name == "g_fmt1":
+            return _format(a[0], a[1:])
+        if name == "g_center":
+            s = _s(a[0])
+            w = int(self._num(a[1]))
+            n = len(s)
+            if w <= n or w >= 256:
+                return s
+            left = (w - n) // 2
+            right = w - n - left
+            return (" " * left) + s + (" " * right)
+        if name in ("g_str_index", "g_str_index_i"):
+            hay = _s(a[0]).encode("utf-8")
+            ndl = _s(a[1]).encode("utf-8")
+            return hay.find(ndl)
+        if name in ("g_str_count", "g_str_count_i"):
+            s = _s(a[0])
+            ch = a[1] if isinstance(a[1], str) else chr(int(self._num(a[1])) & 0xFF)
+            return s.count(ch)
+        if name == "g_str_at":
+            s = _s(a[0]).encode("utf-8")
+            i = int(self._num(a[1]))
+            return chr(s[i]) if 0 <= i < len(s) else "\x00"
+        if name == "g_str_replace_char":
+            s = _s(a[0])
+            fr = a[1] if isinstance(a[1], str) else chr(int(self._num(a[1])) & 0xFF)
+            to = a[2] if isinstance(a[2], str) else chr(int(self._num(a[2])) & 0xFF)
+            return s.replace(fr, to)
+        if name == "g_parse_int":
+            s = _s(a[0]).strip()
+            try:
+                return int(s, 10)
+            except ValueError:
+                return 0
+        if name == "g_int_to_str":
+            return str(int(self._num(a[0])))
+        if name == "g_parse_float":
+            s = _s(a[0]).strip()
+            try:
+                return float(s)
+            except ValueError:
+                return 0.0
+        if name == "puts":
+            self.out.write(_s(a[0]) + "\n")
+            return 0
+        if name in ("g_substr", "g_substr_i"):
+            s = _s(a[0]).encode("utf-8")
+            st = max(0, min(len(s), int(self._num(a[1]))))
+            ln = max(0, int(self._num(a[2])))
+            if st + ln > len(s):
+                ln = len(s) - st
+            return s[st:st + ln].decode("utf-8", "replace")
+        if name == "g_str_replace":
+            return _s(a[0]).replace(_s(a[1]), _s(a[2]))
+        if name in ("g_str_repeat", "g_str_repeat_i"):
+            return _s(a[0]) * max(0, int(self._num(a[1])))
+        if name == "g_read_int":
+            return self._read_int()
+        if name == "g_read_f64":
+            return self._read_f64()
+        if name == "g_read_line":
+            return sys.stdin.readline().rstrip("\r\n")
+        if name in _MATH_UNARY:
+            return _MATH_UNARY[name](float(self._num(a[0])))
+        if name in _MATH_BINARY:
+            return _MATH_BINARY[name](float(self._num(a[0])), float(self._num(a[1])))
         raise InterpError(f"gọi hàm ngoài chưa mô phỏng: '{name}'")
+
+    def _next_stdin_token(self):
+        if self._stdin_tokens is None:
+            self._stdin_tokens = iter(sys.stdin.read().split())
+        try:
+            return next(self._stdin_tokens)
+        except StopIteration:
+            return "0"
+
+    def _read_int(self):
+        tok = self._next_stdin_token()
+        try:
+            return int(tok, 0)
+        except ValueError:
+            return 0
+
+    def _read_f64(self):
+        tok = self._next_stdin_token()
+        try:
+            return float(tok)
+        except ValueError:
+            return 0.0
 
     def do_intrinsic_alias(self, name, a, ins):
         """'g_alloc/g_realloc/g_free' — bí danh cũ, cùng ngữ nghĩa allocator."""
@@ -720,6 +845,8 @@ class Interp:
         a = [self.val(x, env) for x in ins.args]
         if name == "makeslice":
             base, lo, hi = a[0], int(a[1]), int(a[2])
+            if isinstance(base, _FieldPtr):
+                base = base.load()
             if isinstance(base, Slice):
                 base, cap = base.ptr, base.len
             else:
@@ -774,11 +901,90 @@ class Interp:
             if name == "max":
                 return max(n[0], n[1])
             return max(n[1], min(n[0], n[2]))
+        if name == "vol_read":
+            p = a[0]
+            if not isinstance(p, Ptr):
+                raise GPanic("vol_read trên con trỏ null")
+            return self._wrap(p.load(), ins.type)
+        if name == "vol_write":
+            p = a[0]
+            if not isinstance(p, Ptr):
+                raise GPanic("vol_write trên con trỏ null")
+            p.store(a[1])
+            return None
+        if name == "rdtsc":
+            self._tsc += 100
+            return self._tsc
+        if name in ("memcpy", "memmove"):
+            dst, src_p, nb = a[0], a[1], int(self._num(a[2]))
+            esz = _ptr_elem_bytes(ins.args[0].type)
+            cnt = nb // esz if esz > 0 else nb
+            if isinstance(dst, Ptr) and isinstance(src_p, Ptr):
+                tmp = [_deep_copy((src_p + i).load()) for i in range(cnt)]
+                for i, v in enumerate(tmp):
+                    (dst + i).store(v)
+            return dst
+        if name == "memset":
+            dst, val_b, nb = a[0], int(self._num(a[1])) & 0xFF, int(self._num(a[2]))
+            esz = _ptr_elem_bytes(ins.args[0].type)
+            cnt = nb // esz if esz > 0 else nb
+            fill = val_b
+            if esz > 1:
+                fill = int.from_bytes(bytes([val_b] * esz), "little")
+            if isinstance(dst, Ptr):
+                for i in range(cnt):
+                    (dst + i).store(fill)
+            return dst
+        if name == "memcmp":
+            pa, pb, nb = a[0], a[1], int(self._num(a[2]))
+            esz = _ptr_elem_bytes(ins.args[0].type)
+            cnt = nb // esz if esz > 0 else nb
+            if isinstance(pa, Ptr) and isinstance(pb, Ptr):
+                for i in range(cnt):
+                    va = self._num((pa + i).load())
+                    vb = self._num((pb + i).load())
+                    if va != vb:
+                        return -1 if va < vb else 1
+            return 0
+        if name == "test_summary":
+            total = self._test_pass + self._test_fail
+            if self._test_fail == 0:
+                self.err.write(f"\n✓ {self._test_pass}/{total} ca test đều đạt\n")
+            else:
+                self.err.write(f"\n✗ {self._test_fail}/{total} ca test TRƯỢT ({self._test_pass} đạt)\n")
+            return self._test_fail
+        if name in _CMP_BUILTINS:
+            return self._do_cmp_builtin(ins, a)
         if name in ("sizeof", "alignof"):
             raise InterpError(f"'{name}' chưa gấp được thành hằng")
-        if name in ("memcpy", "memmove", "memset", "memcmp"):
-            raise InterpError(f"chưa mô phỏng '{name}'")
         raise InterpError(f"intrinsic chưa mô phỏng: '{name}'")
+
+    def _do_cmp_builtin(self, ins, a):
+        is_check = bool(ins.extra.get("is_check"))
+        line = ins.extra.get("line", 0)
+        nl = ins.extra.get("nleft", 0)
+        ok = self._truthy(a[0])
+        nm = _s(a[1])
+        lfmt = ins.args[2].const
+        rfmt = ins.args[3].const
+        largs = a[4:4 + nl]
+        rargs = a[4 + nl:]
+        if is_check:
+            if ok:
+                self._test_pass += 1
+                self.err.write(f"✓ {nm}\n")
+            else:
+                self._test_fail += 1
+                ls = _format(lfmt, largs)
+                rs = _format(rfmt, rargs)
+                self.err.write(f"✗ {nm} (dòng {line})\n    trái:  {ls}\n    phải:  {rs}\n")
+            return ok
+        if not ok:
+            ls = _format(lfmt, largs)
+            rs = _format(rfmt, rargs)
+            self.err.write(f"✗ {nm} (dòng {line})\n    trái:  {ls}\n    phải:  {rs}\n")
+            raise GPanic(f"assert thất bại: {nm}")
+        return None
 
 
 def _bits_of(ins):
@@ -813,6 +1019,104 @@ class _FieldPtr(Ptr):
     def __repr__(self):
         return f"FieldPtr({self.field})"
 
+
+
+_CMP_BUILTINS = {
+    "assert_eq", "assert_ne", "assert_lt", "assert_le", "assert_gt", "assert_ge",
+    "check_eq", "check_ne", "check_lt", "check_le", "check_gt", "check_ge",
+}
+
+_MATH_UNARY = {
+    "sqrt": math.sqrt, "sin": math.sin, "cos": math.cos, "tan": math.tan,
+    "asin": math.asin, "acos": math.acos, "atan": math.atan,
+    "floor": math.floor, "ceil": math.ceil, "round": (lambda x: float(math.floor(x + 0.5) if x >= 0 else math.ceil(x - 0.5))),
+    "trunc": math.trunc, "fabs": math.fabs,
+    "log": math.log, "log2": math.log2, "log10": math.log10, "exp": math.exp,
+    "cbrt": (lambda x: math.copysign(abs(x) ** (1.0 / 3.0), x)),
+    "isnan": math.isnan, "isinf": math.isinf,
+}
+
+_MATH_BINARY = {
+    "pow": math.pow, "atan2": math.atan2, "fmod": math.fmod, "hypot": math.hypot,
+}
+
+
+def _ptr_elem_bytes(ty):
+    if ty is None or ty.kind != "ptr" or ty.elem is None:
+        return 1
+    e = ty.elem
+    if e.kind == "int":
+        return max(1, (e.bits or 32) // 8)
+    if e.kind == "float":
+        return max(1, (e.bits or 64) // 8)
+    if e.kind in ("char", "bool"):
+        return 1
+    return 1
+
+
+class _StrBytePtr(Ptr):
+    """Con trỏ tới 1 byte trong chuỗi UTF-8 (cho 'for c in str' và s[i])."""
+    __slots__ = ("raw", "idx", "cell")
+
+    def __init__(self, s, idx=0):
+        self.raw = s.encode("utf-8") if isinstance(s, str) else s
+        self.idx = int(idx)
+        self.cell = Cell(0, "str")
+
+    def __add__(self, k):
+        return _StrBytePtr(self.raw, self.idx + int(k))
+
+    def load(self):
+        if not (0 <= self.idx < len(self.raw)):
+            raise GPanic(f"đọc ngoài chuỗi (chỉ số {self.idx}, dài {len(self.raw)})")
+        return chr(self.raw[self.idx])
+
+    def store(self, v):
+        raise GPanic("không thể ghi vào chuỗi bất biến")
+
+
+class _ByteViewPtr(Ptr):
+    """Góc nhìn từng byte (little-endian) vào ô số nguyên khi ép *T -> *u8/*i8."""
+    __slots__ = ("base", "byte_off", "elem_bits", "signed", "cell", "idx")
+
+    def __init__(self, base, byte_off=0, elem_bits=32, signed=False):
+        self.base = base
+        self.byte_off = int(byte_off)
+        self.elem_bits = int(elem_bits)
+        self.signed = bool(signed)
+        self.cell = base.cell
+        self.idx = base.idx
+
+    def __add__(self, k):
+        return _ByteViewPtr(self.base, self.byte_off + int(k), self.elem_bits, self.signed)
+
+    def load(self):
+        eb = max(1, self.elem_bits // 8)
+        elem_delta, boff = divmod(self.byte_off, eb)
+        val = int((self.base + elem_delta).load() or 0) & ((1 << self.elem_bits) - 1)
+        b = (val >> (8 * boff)) & 0xFF
+        if self.signed and b >= 128:
+            b -= 256
+        return b
+
+    def store(self, v):
+        eb = max(1, self.elem_bits // 8)
+        elem_delta, boff = divmod(self.byte_off, eb)
+        p = self.base + elem_delta
+        cur = int(p.load() or 0) & ((1 << self.elem_bits) - 1)
+        mask = ~(0xFF << (8 * boff)) & ((1 << self.elem_bits) - 1)
+        cur = (cur & mask) | ((int(v) & 0xFF) << (8 * boff))
+        p.store(cur)
+
+
+def _copy_field(v):
+    """Sao chép trường struct: sao chép sâu struct con và mảng tại chỗ, giữ nguyên con trỏ *T."""
+    if isinstance(v, StructVal):
+        return v.copy()
+    if isinstance(v, Ptr) and not isinstance(v, (_FieldPtr, _StrBytePtr, _ByteViewPtr)):
+        if v.cell.note.startswith("arr"):
+            return _deep_copy(v)
+    return v
 
 def _deep_copy(v):
     """Sao chép SÂU một giá trị (struct/mảng lồng) — ngữ nghĩa giá trị của G."""
