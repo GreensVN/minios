@@ -1,7 +1,7 @@
 """Kiểm thử LSP server (`tools/glsp.py`): JSON-RPC framing,
 publishDiagnostics, quickfix codeAction, hover (GType), definition (nội tệp &
 xuyên tệp import), completion (biến/hàm/field/method/enum), documentSymbol,
-didChange/didClose và subprocess stdio."""
+references/rename, signatureHelp, formatting, didChange/didClose và subprocess stdio."""
 
 import io
 import os
@@ -64,6 +64,9 @@ class TestGLSP(unittest.TestCase):
         self.assertTrue(caps["documentSymbolProvider"])
         self.assertTrue(caps["referencesProvider"])
         self.assertTrue(caps["renameProvider"]["prepareProvider"])
+        self.assertIn("(", caps["signatureHelpProvider"]["triggerCharacters"])
+        self.assertIn(",", caps["signatureHelpProvider"]["triggerCharacters"])
+        self.assertTrue(caps["documentFormattingProvider"])
         self.assertIsNone(out[1]["result"])
 
     def test_exit_without_shutdown_returns_1(self):
@@ -709,6 +712,174 @@ class TestGLSP(unittest.TestCase):
             self.assertEqual(changes[helper_uri][0]["range"]["start"], {"line": 0, "character": 3})
             self.assertEqual(changes[main_uri][0]["newText"], "twice")
             self.assertEqual(changes[main_uri][0]["range"]["start"], {"line": 2, "character": 11})
+
+    def test_signature_help_functions_methods_nested_and_mid_typing(self):
+        with tempfile.TemporaryDirectory() as td:
+            fpath = os.path.join(td, "sig.g")
+            uri = glsp.path_to_uri(fpath)
+            src = (
+                "struct Point { x: int, y: int }\n"
+                "impl Point {\n"
+                "    fn scale(self, factor: int, bias: int) -> int {\n"
+                "        return self.x * factor + bias\n"
+                "    }\n"
+                "}\n"
+                "fn add(a: int, b: int) -> int {\n"
+                "    return a + b\n"
+                "}\n"
+                "fn main() -> int {\n"
+                "    let pt = Point { x: 2, y: 3 }\n"
+                "    let r1 = add(pt.scale(2, 3), 10)\n"
+                "    let r2 = add(Point { x: 1, y: 2 }.x, 5)\n"
+                '    println("ok {}", r1 + r2)\n'
+                "    return r1 + r2\n"
+                "}\n"
+            )
+            # Bản đang gõ dở (lỗi cú pháp, vẫn phải dùng cached_index)
+            src_typing = src.replace("return r1 + r2", "let r3 = add(10, ")
+
+            rc, out = self._run_session([
+                {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+                    "textDocument": {"uri": uri, "version": 1, "text": src}
+                }},
+                # 1. Tham số 0 của `add(...)` ở dòng 11: `    let r1 = add(pt.scale(2, 3), 10)`
+                {"jsonrpc": "2.0", "id": 1, "method": "textDocument/signatureHelp", "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 11, "character": 17},
+                }},
+                # 2. Tham số 1 của `pt.scale(2, 3)` (bỏ qua `self`, nên index 1 là `bias: int`)
+                {"jsonrpc": "2.0", "id": 2, "method": "textDocument/signatureHelp", "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 11, "character": 29},
+                }},
+                # 3. Tham số 1 của `add(...)` sau lời gọi lồng `pt.scale(2, 3), `
+                {"jsonrpc": "2.0", "id": 3, "method": "textDocument/signatureHelp", "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 11, "character": 33},
+                }},
+                # 4. Dấu phẩy trong struct literal `Point { x: 1, y: 2 }` không làm lệch arg của `add`
+                {"jsonrpc": "2.0", "id": 4, "method": "textDocument/signatureHelp", "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 12, "character": 41},
+                }},
+                # 5. Builtin `println("ok {}", r1 + r2)` ở tham số 1
+                {"jsonrpc": "2.0", "id": 5, "method": "textDocument/signatureHelp", "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 13, "character": 22},
+                }},
+                # 6. Khai báo hàm `fn add(a: int, b: int)` -> không bật signatureHelp
+                {"jsonrpc": "2.0", "id": 6, "method": "textDocument/signatureHelp", "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 6, "character": 8},
+                }},
+                # 7. Đang gõ dở `let r3 = add(10, ` sau didChange
+                {"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {
+                    "textDocument": {"uri": uri, "version": 2},
+                    "contentChanges": [{"text": src_typing}],
+                }},
+                {"jsonrpc": "2.0", "id": 7, "method": "textDocument/signatureHelp", "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 14, "character": 21},
+                }},
+                {"jsonrpc": "2.0", "id": 99, "method": "shutdown"},
+                {"jsonrpc": "2.0", "method": "exit"},
+            ])
+            self.assertEqual(rc, 0)
+            by_id = {m["id"]: m["result"] for m in out if "id" in m}
+
+            # 1. add arg 0
+            self.assertEqual(by_id[1]["activeParameter"], 0)
+            self.assertIn("fn add(a: int, b: int) -> int", by_id[1]["signatures"][0]["label"])
+            self.assertEqual(
+                [p["label"] for p in by_id[1]["signatures"][0]["parameters"]],
+                ["a: int", "b: int"],
+            )
+            # 2. Point.scale arg 1 (`bias: int`, không tính `self`)
+            self.assertEqual(by_id[2]["activeParameter"], 1)
+            self.assertIn("Point.scale", by_id[2]["signatures"][0]["label"])
+            self.assertEqual(
+                [p["label"] for p in by_id[2]["signatures"][0]["parameters"]],
+                ["factor: int", "bias: int"],
+            )
+            # 3. outer add arg 1
+            self.assertEqual(by_id[3]["activeParameter"], 1)
+            self.assertIn("fn add(", by_id[3]["signatures"][0]["label"])
+            # 4. struct literal comma ignored -> add arg 1
+            self.assertEqual(by_id[4]["activeParameter"], 1)
+            self.assertIn("fn add(", by_id[4]["signatures"][0]["label"])
+            # 5. builtin println arg 1
+            self.assertEqual(by_id[5]["activeParameter"], 1)
+            self.assertIn("fn println(", by_id[5]["signatures"][0]["label"])
+            # 6. declaration -> None
+            self.assertIsNone(by_id[6])
+            # 7. mid-typing -> cached_index vẫn trả add arg 1
+            self.assertEqual(by_id[7]["activeParameter"], 1)
+            self.assertIn("fn add(", by_id[7]["signatures"][0]["label"])
+
+    def test_document_formatting(self):
+        with tempfile.TemporaryDirectory() as td:
+            fpath = os.path.join(td, "fmt.g")
+            uri = glsp.path_to_uri(fpath)
+            messy = (
+                "\n\n"
+                "struct   Point{x:int,y:int}\n"
+                "\n\n\n"
+                "fn  sum(p:*Point,  s:slice<u8>)->int{\n"
+                "let a=-p.x+1  // giu   nguyen  comment\n"
+                "if(a>0){\n"
+                "return   a+p.y\n"
+                "}else{\n"
+                "return 0\n"
+                "}\n"
+                "}\n"
+            )
+            expected_4 = (
+                "struct Point { x: int, y: int }\n"
+                "\n"
+                "fn sum(p: *Point, s: slice<u8>) -> int {\n"
+                "    let a = -p.x + 1 // giu   nguyen  comment\n"
+                "    if (a > 0) {\n"
+                "        return a + p.y\n"
+                "    } else {\n"
+                "        return 0\n"
+                "    }\n"
+                "}\n"
+            )
+            rc, out = self._run_session([
+                {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+                    "textDocument": {"uri": uri, "version": 1, "text": messy}
+                }},
+                {"jsonrpc": "2.0", "id": 1, "method": "textDocument/formatting", "params": {
+                    "textDocument": {"uri": uri},
+                    "options": {"tabSize": 4, "insertSpaces": True},
+                }},
+                {"jsonrpc": "2.0", "id": 2, "method": "textDocument/formatting", "params": {
+                    "textDocument": {"uri": uri},
+                    "options": {"tabSize": 2, "insertSpaces": False},
+                }},
+                {"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {
+                    "textDocument": {"uri": uri, "version": 2},
+                    "contentChanges": [{"text": expected_4}],
+                }},
+                {"jsonrpc": "2.0", "id": 3, "method": "textDocument/formatting", "params": {
+                    "textDocument": {"uri": uri},
+                    "options": {"tabSize": 4, "insertSpaces": True},
+                }},
+                {"jsonrpc": "2.0", "id": 99, "method": "shutdown"},
+                {"jsonrpc": "2.0", "method": "exit"},
+            ])
+            self.assertEqual(rc, 0)
+            by_id = {m["id"]: m["result"] for m in out if "id" in m}
+
+            # 1. Định dạng 4 spaces
+            self.assertEqual(len(by_id[1]), 1)
+            self.assertEqual(by_id[1][0]["newText"], expected_4)
+            # 2. Định dạng bằng tab (`insertSpaces: False`)
+            self.assertEqual(len(by_id[2]), 1)
+            self.assertIn("\n\tlet a = -p.x + 1", by_id[2][0]["newText"])
+            self.assertIn("\n\t\treturn a + p.y", by_id[2][0]["newText"])
+            # 3. Đã chuẩn -> trả [] (idempotent)
+            self.assertEqual(by_id[3], [])
 
     def test_subprocess_stdio_end_to_end(self):
         glsp_py = os.path.join(ROOT, "tools", "glsp.py")
