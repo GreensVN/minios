@@ -6,13 +6,13 @@
 
 enum Flags { Read = 1 << 0, Write = 1 << 1, Exec = 1 << 2, RW = Read + Write }
 enum Sz { ByteN = sizeof(u8), WordN = sizeof(u16), QuadN = sizeof(u64) }
-enum Alias { Two = 1 + 1, AlsoTwo = 2 }     // hai biến thể cùng giá trị 2
+enum Alias { Two = 1 + 1, AlsoTwo = 2 } // hai biến thể cùng giá trị 2
 
 fn main() -> int {
     println("{} {} {} {}", Read as int, Write as int, Exec as int, RW as int)
     println("{} {} {}", ByteN as int, WordN as int, QuadN as int)
-    let buf: [Exec]u8                        // Exec = 4 -> [4]u8
+    let buf: [Exec]u8 // Exec = 4 -> [4]u8
     println("buflen={}", len(buf))
-    println("{}", Two)                       // giá trị 2 -> in tên đầu "Two"
+    println("{}", Two) // giá trị 2 -> in tên đầu "Two"
     return 0
 }

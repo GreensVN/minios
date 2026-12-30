@@ -11,13 +11,13 @@ impl Acc {
 
 fn main() -> int {
     n = 0
-    show3(nx(), nx(), nx())                 // 1 2 3
+    show3(nx(), nx(), nx()) // 1 2 3
     n = 0
-    println("{} {} {}", nx(), nx(), nx())   // 1 2 3
+    println("{} {} {}", nx(), nx(), nx()) // 1 2 3
     n = 5
-    show3(n, nx(), n)                       // 5 6 6 (đọc n, tăng n, đọc n)
+    show3(n, nx(), n) // 5 6 6 (đọc n, tăng n, đọc n)
     let mut acc = Acc { sum: 0 }
     n = 0
-    println("{}", acc.add2(nx(), nx()))     // a=1, b=2 -> 3
+    println("{}", acc.add2(nx(), nx())) // a=1, b=2 -> 3
     return 0
 }

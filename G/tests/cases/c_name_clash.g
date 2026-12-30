@@ -16,7 +16,7 @@ fn f(round: int, index: int) -> int {
 }
 fn main() -> int {
     println("{} {}", bump(), log)
-    let v = V{exp: 1, log: 2, index: 3}
+    let v = V { exp: 1, log: 2, index: 3 }
     let e = sin
     println("{} {} {} {}", v.exp, v.log, v.index, e)
     println("{} {}", exp, f(1, 2))

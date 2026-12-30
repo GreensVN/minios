@@ -10,7 +10,7 @@ fn dem() -> int {
 fn main() -> int {
     println("min(3,9)={}, max(3,9)={}", min(3, 9), max(3, 9))
     println("abs(-42)={}, clamp(15,0,10)={}, clamp(-5,0,10)={}",
-            abs(-42), clamp(15, 0, 10), clamp(-5, 0, 10))
+        abs(-42), clamp(15, 0, 10), clamp(-5, 0, 10))
 
     // mỗi lời gọi có tác dụng phụ chỉ được đánh giá đúng 1 lần
     let m: int = min(dem(), 100)
@@ -25,7 +25,7 @@ fn main() -> int {
     // sizeof
     let big: i64 = 1
     println("sizeof(int)={}, sizeof(i64)={}, sizeof(big*2)={}, sizeof(arr)={}",
-            sizeof(int), sizeof(i64), sizeof(big * 2), sizeof(arr))
+        sizeof(int), sizeof(i64), sizeof(big * 2), sizeof(arr))
 
     // số học cơ số + dấu gạch dưới
     let a: int = 0xFF

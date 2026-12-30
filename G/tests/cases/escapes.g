@@ -5,7 +5,7 @@ fn main() -> int {
     print("a\tb\tc\n")
 
     // Hex escape liền chữ cái (kiểm tra lỗi 'greedy hex' đã sửa)
-    println("\x41\x42\x43end")          // ABCend
+    println("\x41\x42\x43end") // ABCend
 
     // Unicode \u{...}
     println("trái tim: \u{2764}")

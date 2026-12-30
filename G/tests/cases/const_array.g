@@ -28,6 +28,6 @@ fn main() -> int {
 
     // sizeof trên kiểu mảng hằng -> đúng số byte
     println("sizeof([CAP]int) = {}, sizeof([N+1]i64) = {}",
-            sizeof([CAP]int), sizeof([N + 1]i64))
+        sizeof([CAP]int), sizeof([N + 1]i64))
     return 0
 }

@@ -17,7 +17,7 @@ fn main() -> int {
     let x: int = 3
     println("{}", [x, x * 2][1])
     // trường mảng trong struct literal vẫn là initializer thường
-    let s: S = S{v: [1, 2], m: [[1, 2], [3, 4]]}
+    let s: S = S { v: [1, 2], m: [[1, 2], [3, 4]] }
     println("{} {}", s.v[1], s.m[1][0])
     return 0
 }

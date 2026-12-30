@@ -11,11 +11,11 @@ fn main() -> int {
     let ps: [3]*int = [&a, &b, &c]
     let mut total: int = 0
     for i in 0..3 { total += *ps[i] }
-    println("tổng qua mảng con trỏ = {}", total)   // 60
+    println("tổng qua mảng con trỏ = {}", total) // 60
 
     // Sửa biến gốc qua con trỏ trong mảng
     *ps[1] = 200
-    println("b sau khi sửa = {}", b)               // 200
+    println("b sau khi sửa = {}", b) // 200
 
     // Mảng con trỏ tới struct cấp phát động
     let mut nodes: [3]*Node = [null, null, null]
@@ -25,7 +25,7 @@ fn main() -> int {
     }
     let mut s: int = 0
     for i in 0..3 { s += nodes[i].val }
-    println("tổng node = {}", s)                   // 600
+    println("tổng node = {}", s) // 600
     for i in 0..3 { g_free(nodes[i]) }
     return 0
 }

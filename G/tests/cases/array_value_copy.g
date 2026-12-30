@@ -23,7 +23,7 @@ fn main() -> int {
     println("{} {} {}", bump(x), x[0], peek(x))
 
     // struct chứa mảng: sao chép sâu theo giá trị
-    let s = Box{v: [1, 2]}
+    let s = Box { v: [1, 2] }
     let mut t = s
     t.v[0] = 5
     println("{} {}", s.v[0], t.v[0])

@@ -6,10 +6,10 @@ struct default { switch: int, char: int, register: int }
 enum class { typedef, volatile, auto }
 
 let mut total: int = 0
-fn bump(exp: int, log: int) -> int { return exp + log }   // tham số trùng hàm libc
+fn bump(exp: int, log: int) -> int { return exp + log } // tham số trùng hàm libc
 
-fn shadow_test(total: int) -> int {   // tham số che global
-    let mut total = total * 2         // che tiếp
+fn shadow_test(total: int) -> int { // tham số che global
+    let mut total = total * 2 // che tiếp
     total += 1
     return total
 }
@@ -32,7 +32,7 @@ fn main() -> int {
     total = 10
     println("{} {}", shadow_test(total), total)
     let nodes: [3]*int = [null, null, null]
-    for i in 0..3 { g_free(nodes[i]) }   // đối số builtin cũng phải đổi tên đúng
+    for i in 0..3 { g_free(nodes[i]) } // đối số builtin cũng phải đổi tên đúng
     println("{}", len(nodes))
     return 0
 }

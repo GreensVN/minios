@@ -10,7 +10,7 @@ fn main() -> int {
     assert_ge(3, 3)
     assert_lt('a', 'b')
     assert_lt("abc", "abd")
-    assert_lt(Low, High)         // enum theo giá trị
+    assert_lt(Low, High) // enum theo giá trị
     // check_* (ghi nhận; tất cả đạt)
     check_lt(1, 2, "1<2")
     check_le(2, 2, "2<=2")

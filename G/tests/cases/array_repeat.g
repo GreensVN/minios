@@ -13,6 +13,6 @@ fn main() -> int {
     const N: int = 3
     let c = [9; N * 2]
     println("{} {}", len(c), c[5])
-    println("{}", S{flags: [true; 4]})
+    println("{}", S { flags: [true; 4] })
     return 0
 }

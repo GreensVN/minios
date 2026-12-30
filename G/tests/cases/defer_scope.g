@@ -4,7 +4,7 @@ fn tai_nguyen(id: int) -> int {
     defer println("  [đóng tài nguyên {}]", id)
     println("  mở tài nguyên {}", id)
     if id == 0 {
-        return -1            // return sớm vẫn chạy defer
+        return -1 // return sớm vẫn chy defer
     }
     return id * 10
 }

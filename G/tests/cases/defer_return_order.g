@@ -5,7 +5,7 @@ struct P { x: int, y: int }
 let mut n: int = 0
 fn scalar() -> int { defer n = 999 return n + 1 }
 fn strv() -> str { defer n = 7 let a = "ab" return a }
-fn structv() -> P { defer n = 5 return P{x: n, y: 1} }
+fn structv() -> P { defer n = 5 return P { x: n, y: 1 } }
 fn nested() -> int {
     defer println("outer")
     { defer println("inner") println("blk") }

@@ -2,12 +2,12 @@
 // điểm vào kernel. (@naked/@section/@noreturn được kiểm qua biên dịch freestanding.)
 
 @packed
-struct Packed { a: u8, b: u32, c: u8 }     // không đệm -> 6 byte
+struct Packed { a: u8, b: u32, c: u8 } // không đệm -> 6 byte
 
-struct Plain { a: u8, b: u32, c: u8 }       // có đệm -> 12 byte
+struct Plain { a: u8, b: u32, c: u8 } // có đệm -> 12 byte
 
 @align(64)
-let cache_line: [4]u64 = [1, 2, 3, 4]       // căn theo 64 byte (dòng cache)
+let cache_line: [4]u64 = [1, 2, 3, 4] // căn theo 64 byte (dòng cache)
 
 @inline
 fn dbl(x: int) -> int { return x * 2 }
