@@ -26,7 +26,8 @@ sys.path.insert(0, ROOT)
 from compiler.lexer import Lexer                      # noqa: E402
 from compiler.parser import Parser                    # noqa: E402
 from compiler.checker import Checker                  # noqa: E402
-from compiler.codegen import Codegen                  # noqa: E402
+from compiler.irgen import IRGen                      # noqa: E402
+from compiler.backend_c_ir import CIRBackend          # noqa: E402
 from compiler import layout as L                      # noqa: E402
 from compiler import target as TG                     # noqa: E402
 from compiler import types as T                       # noqa: E402
@@ -45,7 +46,8 @@ def build(src, target=None):
 def c_layout(src, struct_names):
     """Bố cục THẬT theo trình biên dịch C: {tên: (size, align, {trường: off})}."""
     prog, ck = build(src)
-    c_code = Codegen(prog).generate()
+    mod = IRGen(prog, enum_values=ck.enums, target=ck.target).generate()
+    c_code = CIRBackend().emit(mod)
     lines = []
     for sname in struct_names:
         fields = ck.struct_order[sname]

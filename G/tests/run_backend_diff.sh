@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# So khớp ĐẦU RA giữa hai backend C: bản cũ (đọc AST, mặc định) và bản mới
-# (đọc G-IR, '--backend=c-ir').
+# So khớp ĐẦU RA giữa backend C mặc định (G-IR chưa tối ưu) và G-IR có tối ưu
+# ('--opt-ir') sau Giai đoạn C (codegen.py đã gỡ bỏ).
 #
 # Đây là cơ chế kiểm chứng của Giai đoạn B (ARCHITECTURE.md §3): backend mới chỉ
 # được đổi thành mặc định khi bộ này khớp 100%. Chạy song song hai backend rồi
@@ -35,7 +35,7 @@ for src in "$ROOT"/examples/*.g "$ROOT"/tests/cases/*.g; do
     old_rc=$?
 
     # backend mới (đọc IR)
-    if ! "$GC" "$src" --backend=c-ir -o "$TMP/$name.new" \
+    if ! "$GC" "$src" --opt-ir -o "$TMP/$name.new" \
             >"$TMP/$name.err" 2>&1; then
         unsup=$((unsup+1))
         UNSUP_LIST+=("$name: $(head -1 "$TMP/$name.err" | cut -c1-90)")
@@ -63,7 +63,7 @@ for src in "$ROOT"/tests/freestanding/*.g "$ROOT"/examples/kernel/*.g; do
     [ -e "$src" ] || continue
     name="$(basename "$src" .g)"
     "$GC" "$src" --freestanding -c -o "$TMP/$name.fo" >/dev/null 2>&1 || continue
-    if "$GC" "$src" --backend=c-ir --freestanding -c -o "$TMP/$name.fn" \
+    if "$GC" "$src" --opt-ir --freestanding -c -o "$TMP/$name.fn" \
             >"$TMP/$name.ferr" 2>&1; then
         echo -e "${GREEN}KHỚP${RST}        $name (freestanding)"
         same=$((same+1))
@@ -79,7 +79,7 @@ for src in "$ROOT"/tests/panic/*.g; do
     [ -e "$src" ] || continue
     name="$(basename "$src" .g)"
     want="$ROOT/tests/panic/$name.txt"
-    "$GC" "$src" --backend=c-ir -o "$TMP/$name.pn" >/dev/null 2>&1 || {
+    "$GC" "$src" --opt-ir -o "$TMP/$name.pn" >/dev/null 2>&1 || {
         echo -e "${RED}KHÁC${RST}         $name (panic: c-ir không dịch được)"
         diff_n=$((diff_n+1)); continue; }
     "$TMP/$name.pn" </dev/null >"$TMP/$name.pout" 2>&1

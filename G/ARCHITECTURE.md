@@ -131,12 +131,12 @@ Giai đoạn A  (ĐÃ XONG — xem §4)
   Đường sinh mã C giữ NGUYÊN, không đụng tới.
   → rủi ro hồi quy bằng 0; chứng minh IR biểu diễn được toàn bộ ngôn ngữ.
 
-Giai đoạn B  (tiếp theo)
+Giai đoạn B  (ĐÃ XONG — xem §7)
   Viết backend C thứ hai đọc TỪ IR (`--backend=c-ir`).
   Chạy song song, so khớp đầu ra với backend hiện tại trên cả bộ test.
   Khi khớp 100% → đổi mặc định, backend cũ thành fallback.
 
-Giai đoạn C
+Giai đoạn C  (ĐÃ XONG — v0.28.0)
   Xoá backend cũ. Lúc này LLVM/WASM chỉ là "một backend nữa đọc IR".
 ```
 
@@ -216,11 +216,15 @@ Bài học về PHẠM VI kiểm chứng: bộ so khớp ban đầu chỉ chạy
 freestanding vẫn còn hỏng. Chỉ khi mở rộng sang `tests/freestanding/` và
 `tests/panic/` mới lộ ra. Một bộ so khớp chỉ mạnh bằng phạm vi đầu vào của nó.
 
-### Giai đoạn C (tiếp theo)
+### Giai đoạn C (ĐÃ XONG — v0.28.0)
 
-Đổi mặc định sang backend đọc-từ-IR, rồi xoá đường AST→C. Chưa làm trong bản
-này: nên để hai backend chạy song song thêm một thời gian, vì bộ so khớp là
-mạng an toàn rẻ nhất đang có.
+Đã đổi mặc định sang backend C đọc từ G-IR (`backend_c_ir.py` đăng ký tên `c`
+và giữ bí danh `c-ir`), hợp nhất frontend trong `driver.py` (`Checker` →
+`memcheck` → `-w`/`-W`), tách `compiler/fmt_spec.py`, xóa bỏ hoàn toàn
+`compiler/codegen.py` (2.490 dòng) cùng `AstBackend`, và dọn 11 thuộc tính động
+không còn dùng trong `checker.py`. `tests/run_backend_diff.sh` chuyển sang so
+khớp mặc định `c` với `c --opt-ir` (106/106 khớp, `run_tests.sh` 248/248 pass
+với 0 cảnh báo C).
 
 ## 8. CHƯA làm (nói rõ để không gây hiểu nhầm)
 
