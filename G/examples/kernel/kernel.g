@@ -107,7 +107,7 @@ fn put_hex(v: u32) {
 }
 
 fn put_uint(v: u32) {
-    let mut buf: [12] char = ['0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0']
+    let mut buf: [12]char = ['0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0']
     let mut n = v
     let mut i = 0
     if n == 0 { print_char('0'); return }

@@ -28,7 +28,7 @@ fn day_name(d: str) -> str {
 
 fn main() -> int {
     // mảng + len
-    let nums: [5] int = [10, 20, 30, 40, 50]
+    let nums: [5]int = [10, 20, 30, 40, 50]
     let mut total: int = 0
     for i in 0..len(nums) {
         total += nums[i]

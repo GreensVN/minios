@@ -21,16 +21,16 @@ fn print_arr(label: str, a: *int, n: int) {
 }
 
 fn main() -> int {
-    let src: [8] int = [-2, 5, 0, 9, -4, 6, 3, 8]
+    let src: [8]int = [-2, 5, 0, 9, -4, 6, 3, 8]
     print_arr("nguồn:   ", &src[0], 8)
 
     // map: bình phương từng phần tử
-    let mut mapped: [8] int = [0, 0, 0, 0, 0, 0, 0, 0]
+    let mut mapped: [8]int = [0, 0, 0, 0, 0, 0, 0, 0]
     map_into(&mapped[0], &src[0], 8, square)
     print_arr("bình phương: ", &mapped[0], 8)
 
     // filter: chỉ giữ số dương
-    let mut kept: [8] int = [0, 0, 0, 0, 0, 0, 0, 0]
+    let mut kept: [8]int = [0, 0, 0, 0, 0, 0, 0, 0]
     let k = filter_into(&kept[0], &src[0], 8, is_positive)
     print_arr("số dương:  ", &kept[0], k)
 
@@ -44,7 +44,7 @@ fn main() -> int {
         count_if(&src[0], 8, is_even), find_first(&src[0], 8, is_even))
 
     // Bảng phép biến đổi: mảng struct chứa con trỏ hàm
-    let pipeline: [2] Transform = [
+    let pipeline: [2]Transform = [
         Transform { name: "x2", apply: dbl },
         Transform { name: "x^2", apply: square },
     ]

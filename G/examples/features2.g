@@ -21,7 +21,7 @@ fn main() -> int {
     g_free(greeting)
 
     println("\n== swap + số học con trỏ ==")
-    let mut a: [6] int = [9, 1, 8, 2, 7, 3]
+    let mut a: [6]int = [9, 1, 8, 2, 7, 3]
     swap(a[0], a[5])
     print("sau swap:")
     for i in 0..6 { print(" {}", a[i]) }

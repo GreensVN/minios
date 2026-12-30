@@ -41,8 +41,8 @@ fn main() -> int {
     println("đếm 0 dẫn đầu của u32 0x0000FFFF = {}", clz(0x0000FFFF as u32))
 
     // --- Bộ nhớ thô ---
-    let mut a: [4] u32 = [10, 20, 30, 40]
-    let mut b: [4] u32 = [0, 0, 0, 0]
+    let mut a: [4]u32 = [10, 20, 30, 40]
+    let mut b: [4]u32 = [0, 0, 0, 0]
     memcpy(&b[0], &a[0], sizeof(u32) * 4)
     println("memcpy b=[{}, {}, {}, {}] giống a? {}",
         b[0], b[1], b[2], b[3], memcmp(&a[0], &b[0], sizeof(u32) * 4) == 0)
