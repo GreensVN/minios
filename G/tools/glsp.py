@@ -18,7 +18,8 @@ TÍNH NĂNG HỖ TRỢ
 - `textDocument/references` (tìm mọi vị trí tham chiếu biến cục bộ, hàm, struct/field, method, enum/variant, kể cả xuyên `import`)
 - `textDocument/prepareRename` & `textDocument/rename` (đổi tên ký hiệu an toàn trả về `WorkspaceEdit`, tự kiểm tra định danh & từ khóa)
 - `textDocument/signatureHelp` (gợi ý chữ ký & tham số hiện tại khi gõ `(` hoặc `,`, hỗ trợ hàm, method và builtin)
-- `textDocument/formatting` (định dạng mã nguồn G chuẩn hóa thụt lề, khoảng trắng toán tử, bảo toàn comment và bất biến)
+- `textDocument/formatting` (định dạng mã nguồn G dùng chung với CLI `tools/gfmt.py`)
+- `textDocument/semanticTokens/full` (tô màu ngữ nghĩa chuẩn LSP 3.17 theo `Checker` & `DocumentIndex`: phân biệt `struct`, `enum`, `enumMember`, `property`, `method`, `parameter`, `variable` `mut`/`const`, `type`, `defaultLibrary`)
 
 CÁCH DÙNG
 =========
@@ -42,14 +43,8 @@ if _G_ROOT not in sys.path:
 
 from compiler import ast_nodes as A  # noqa: E402
 from compiler import driver  # noqa: E402
-from compiler.lexer import (
-    KEYWORDS as _LEX_KEYWORDS,
-    MULTI_OPS as _MULTI_OPS,
-    SINGLE_OPS as _SINGLE_OPS,
-    THREE_OPS as _THREE_OPS,
-    LexError,
-    Lexer,
-)  # noqa: E402
+from compiler.lexer import KEYWORDS as _LEX_KEYWORDS, LexError, Lexer  # noqa: E402
+from tools.gfmt import format_g_source  # noqa: E402
 from compiler.diag import Diagnostic, FixIt, Label, Span, _file_uri  # noqa: E402
 from compiler.target import get as get_target  # noqa: E402
 
@@ -216,6 +211,40 @@ _G_KEYWORDS = (
     "defer", "import", "extern", "comptime", "true", "false", "null",
     "alloc", "free", "realloc", "sizeof",
 )
+
+# LSP 3.17 Semantic Tokens Legend
+SEMANTIC_TOKEN_TYPES = (
+    "namespace",
+    "type",
+    "struct",
+    "enum",
+    "interface",
+    "enumMember",
+    "parameter",
+    "variable",
+    "property",
+    "function",
+    "method",
+    "keyword",
+    "number",
+    "string",
+    "operator",
+    "comment",
+)
+SEMANTIC_TOKEN_MODIFIERS = (
+    "declaration",
+    "readonly",
+    "mutable",
+    "defaultLibrary",
+)
+_SEM_TYPE_IDX = {name: i for i, name in enumerate(SEMANTIC_TOKEN_TYPES)}
+_SEM_MOD_BIT = {name: (1 << i) for i, name in enumerate(SEMANTIC_TOKEN_MODIFIERS)}
+
+_PRIMITIVE_TYPES = frozenset({
+    "int", "i8", "i16", "i32", "i64",
+    "u8", "u16", "u32", "u64", "usize", "isize",
+    "f32", "f64", "bool", "str", "char", "void", "slice",
+})
 
 
 def _strip_type_name(tstr: str) -> str:
@@ -1427,6 +1456,211 @@ class DocumentIndex:
 
 
 
+    def semantic_tokens_full(self, text: str) -> list:
+        """Tạo mảng delta 5 phần tử chuẩn LSP 3.17 cho `textDocument/semanticTokens/full`."""
+        toks = self._tokenize_safe(text)
+        if not toks:
+            return []
+
+        real_ap = os.path.abspath(self.real_path) if self.real_path else ""
+
+        # Các dòng khai báo enum/struct/method trong tệp hiện tại để gắn `declaration` chính xác
+        enum_decl_lines = set()
+        struct_decl_lines = set()
+        method_decl_lines = set()
+        for sym in self.top_defs.values():
+            fap = os.path.abspath(sym.file) if sym.file else real_ap
+            if fap != real_ap:
+                continue
+            if sym.kind == "enum":
+                enum_decl_lines.add(sym.line)
+            elif sym.kind == "struct":
+                struct_decl_lines.add(sym.line)
+        for msym in self.methods.values():
+            fap = os.path.abspath(msym.file) if msym.file else real_ap
+            if fap == real_ap:
+                method_decl_lines.add((msym.line, msym.name))
+        field_decl_lines = set()
+        for fsym in self.fields.values():
+            fap = os.path.abspath(fsym.file) if fsym.file else real_ap
+            if fap == real_ap:
+                field_decl_lines.add((fsym.line, fsym.name))
+
+        def _prev_sig(idx: int):
+            k = idx - 1
+            while k >= 0 and toks[k].kind == "op" and toks[k].value == ";":
+                k -= 1
+            return toks[k] if k >= 0 else None
+
+        def _next_sig(idx: int):
+            k = idx + 1
+            while k < len(toks) and toks[k].kind == "op" and toks[k].value == ";":
+                k += 1
+            return toks[k] if k < len(toks) else None
+
+        def _is_mut_sym(sym) -> bool:
+            return bool(sym and sym.hover.startswith(("let mut ", "(param) mut ", "for mut ")))
+
+        def _is_const_sym(sym) -> bool:
+            return bool(sym and (sym.kind == "const" or sym.hover.startswith("const ")))
+
+        MOD_DECL = _SEM_MOD_BIT["declaration"]
+        MOD_RO = _SEM_MOD_BIT["readonly"]
+        MOD_MUT = _SEM_MOD_BIT["mutable"]
+        MOD_STD = _SEM_MOD_BIT["defaultLibrary"]
+
+        raw_entries = []
+        seen_pos = set()
+
+        for i, tok in enumerate(toks):
+            if tok.kind != "id" or not tok.value or "\n" in tok.value:
+                continue
+            line0 = max(0, tok.line - 1)
+            col0 = max(0, tok.col - 1)
+            pos_key = (line0, col0)
+            if pos_key in seen_pos:
+                continue
+
+            prev = _prev_sig(i)
+            nxt = _next_sig(i)
+            pv = prev.value if prev else ""
+            nv = nxt.value if nxt else ""
+            scope = self._enclosing_scope(tok.line)
+
+            ttype = None
+            mods = 0
+
+            # 1. Thành viên sau `.` (field hoặc method)
+            if pv == ".":
+                matched_kind = None
+                if scope is not None:
+                    for fline, fname, owner, _ in scope.field_hits:
+                        if fline == tok.line and fname == tok.value:
+                            if (owner, fname) in self.methods:
+                                matched_kind = "method"
+                            elif (owner, fname) in self.fields:
+                                matched_kind = "property"
+                            break
+                if matched_kind is None:
+                    matched_kind = "method" if nv == "(" else "property"
+                ttype = matched_kind
+
+            # 2. Thành viên sau `::` (enum variant hoặc static method)
+            elif pv == "::":
+                ttype = "method" if nv == "(" else "enumMember"
+                if ttype == "enumMember":
+                    mods |= MOD_RO
+
+            # 3. Định danh ngay sau từ khóa khai báo
+            elif pv == "fn":
+                if (tok.line, tok.value) in method_decl_lines:
+                    ttype = "method"
+                else:
+                    ttype = "function"
+                mods |= MOD_DECL
+            elif pv == "struct":
+                ttype = "struct"
+                mods |= MOD_DECL
+            elif pv == "enum":
+                ttype = "enum"
+                mods |= MOD_DECL
+            elif pv == "trait":
+                ttype = "interface"
+                mods |= MOD_DECL
+            elif pv == "const":
+                ttype = "variable"
+                mods |= MOD_DECL | MOD_RO
+            elif pv in ("let", "mut", "for"):
+                # Phân biệt tham số `mut x: T` ở dòng header hàm với biến `let mut x`
+                if scope is not None and tok.line == scope.start_line and (nv == ":" or tok.value == "self"):
+                    ttype = "parameter"
+                    mods |= MOD_DECL | (MOD_MUT if pv == "mut" else 0)
+                else:
+                    ttype = "variable"
+                    mods |= MOD_DECL
+                    loc = self._find_local(scope, tok.value, tok.line) if scope is not None else None
+                    if pv == "mut" or _is_mut_sym(loc):
+                        mods |= MOD_MUT
+
+            # 4. Kiểu nguyên thủy tích hợp
+            elif tok.value in _PRIMITIVE_TYPES:
+                ttype = "type"
+                mods |= MOD_STD
+
+            # 5. Khai báo tham số hàm ở dòng header (`(a: int, b: int)` hoặc `(self)`)
+            elif scope is not None and tok.line == scope.start_line and (
+                (pv in ("(", ",") and nv == ":") or tok.value == "self"
+            ):
+                loc = self._find_local(scope, tok.value, tok.line)
+                ttype = "parameter"
+                mods |= MOD_DECL | (MOD_MUT if _is_mut_sym(loc) else 0)
+
+            # 6. Khai báo field struct hoặc key trong struct literal (`{ x: ... }`)
+            elif pv in ("{", ",") and nv == ":":
+                ttype = "property"
+                if (tok.line, tok.value) in field_decl_lines or tok.line in struct_decl_lines:
+                    mods |= MOD_DECL
+
+            # 7. Khai báo biến thể enum (`enum Color { Red, Green }`)
+            elif tok.line in enum_decl_lines and pv in ("{", ","):
+                ttype = "enumMember"
+                mods |= MOD_DECL | MOD_RO
+
+            # 8. Biến cục bộ / tham số trong scope
+            elif scope is not None and self._find_local(scope, tok.value, tok.line) is not None:
+                loc = self._find_local(scope, tok.value, tok.line)
+                if loc.kind == "param":
+                    ttype = "parameter"
+                    if _is_mut_sym(loc):
+                        mods |= MOD_MUT
+                else:
+                    ttype = "variable"
+                    if _is_mut_sym(loc):
+                        mods |= MOD_MUT
+                    if _is_const_sym(loc):
+                        mods |= MOD_RO
+
+            # 9. Khai báo cấp cao (hàm, struct, enum, trait, const/global)
+            elif tok.value in self.top_defs:
+                sym = self.top_defs[tok.value]
+                if sym.kind == "function":
+                    ttype = "function"
+                elif sym.kind == "struct":
+                    ttype = "struct"
+                elif sym.kind == "enum":
+                    ttype = "enum"
+                elif sym.kind == "trait":
+                    ttype = "interface"
+                elif sym.kind == "const":
+                    ttype = "variable"
+                    mods |= MOD_RO
+                else:
+                    ttype = "variable"
+                    if _is_mut_sym(sym):
+                        mods |= MOD_MUT
+
+            # 10. Builtin (`println`, `alloc`, `free`, ...)
+            elif tok.value in _BUILTIN_SIGS:
+                ttype = "function"
+                mods |= MOD_STD
+
+            if ttype is not None:
+                seen_pos.add(pos_key)
+                raw_entries.append((line0, col0, len(tok.value), _SEM_TYPE_IDX[ttype], mods))
+
+        raw_entries.sort(key=lambda e: (e[0], e[1]))
+        data = []
+        prev_line = 0
+        prev_col = 0
+        for line0, col0, length, t_idx, mod_bits in raw_entries:
+            d_line = line0 - prev_line
+            d_col = (col0 - prev_col) if d_line == 0 else col0
+            data.extend((d_line, d_col, length, t_idx, mod_bits))
+            prev_line = line0
+            prev_col = col0
+        return data
+
+
 # ---------- JSON-RPC 2.0 framing ----------
 
 def read_message(in_stream):
@@ -1466,332 +1700,6 @@ def write_message(out_stream, payload: dict):
     out_stream.flush()
 
 
-
-# ---------- G Source Formatter (`textDocument/formatting`) ----------
-
-_FMT_BINARY_OPS = {
-    "=", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>",
-    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=",
-    "+", "-", "*", "/", "%", "<", ">", "&", "|", "^", "->", "=>",
-}
-_FMT_UNARY_PREV_OPS = _FMT_BINARY_OPS | {
-    "(", "[", "{", ",", ";", ":", "..", "..=", "!", "~",
-}
-_FMT_UNARY_PREV_KWS = {
-    "return", "let", "mut", "const", "if", "else", "while",
-    "for", "in", "match", "as", "try",
-}
-_FMT_SPACE_BEFORE_PAREN_KWS = {
-    "if", "while", "for", "match", "return", "in", "as", "else",
-}
-_FMT_GENERIC_PREV_KWS = {"fn", "struct", "enum", "trait", "impl", "as"}
-_FMT_GENERIC_PREV_OPS = {":", "->", "*", ",", "<"}
-
-
-def _tokenize_fmt_line(line: str, block_depth: int):
-    """Tách 1 dòng nguồn G thành chuỗi `(kind, text)` bảo toàn nguyên vẹn chuỗi/ký tự/comment.
-    Trả về `(tokens, new_block_depth)`."""
-    tokens = []
-    i = 0
-    n = len(line)
-    if block_depth > 0:
-        # Đang nằm trong block comment đa dòng
-        start = 0
-        while i < n and block_depth > 0:
-            if line[i:i + 2] == "/*":
-                block_depth += 1
-                i += 2
-            elif line[i:i + 2] == "*/":
-                block_depth -= 1
-                i += 2
-            else:
-                i += 1
-        tokens.append(("comment_cont", line[start:i]))
-
-    while i < n:
-        ch = line[i]
-        if ch in " \t\r":
-            i += 1
-            continue
-        # Line comment
-        if ch == "/" and i + 1 < n and line[i + 1] == "/":
-            tokens.append(("comment", line[i:].rstrip()))
-            break
-        # Block comment (hỗ trợ lồng nhau)
-        if ch == "/" and i + 1 < n and line[i + 1] == "*":
-            start = i
-            block_depth = 1
-            i += 2
-            while i < n and block_depth > 0:
-                if line[i:i + 2] == "/*":
-                    block_depth += 1
-                    i += 2
-                elif line[i:i + 2] == "*/":
-                    block_depth -= 1
-                    i += 2
-                else:
-                    i += 1
-            tokens.append(("comment", line[start:i]))
-            continue
-        # String literal
-        if ch == '"':
-            start = i
-            i += 1
-            while i < n:
-                if line[i] == "\\":
-                    i += 2
-                elif line[i] == '"':
-                    i += 1
-                    break
-                else:
-                    i += 1
-            tokens.append(("str", line[start:i]))
-            continue
-        # Char literal
-        if ch == "'":
-            start = i
-            i += 1
-            while i < n:
-                if line[i] == "\\":
-                    i += 2
-                elif line[i] == "'":
-                    i += 1
-                    break
-                else:
-                    i += 1
-            tokens.append(("char", line[start:i]))
-            continue
-        # Identifier / Keyword
-        if ch.isalpha() or ch == "_":
-            start = i
-            i += 1
-            while i < n and (line[i].isalnum() or line[i] == "_"):
-                i += 1
-            word = line[start:i]
-            tokens.append(("kw" if word in _LEX_KEYWORDS else "id", word))
-            continue
-        # Number literal (hỗ trợ hex/bin/oct/float/exponent)
-        if ch.isdigit():
-            start = i
-            i += 1
-            while i < n and (line[i].isalnum() or line[i] == "_"):
-                i += 1
-            if i < n and line[i] == "." and (i + 1 < n and line[i + 1].isdigit()):
-                i += 1
-                while i < n and (line[i].isalnum() or line[i] == "_"):
-                    i += 1
-            if i < n and line[i - 1] in ("e", "E") and line[i] in ("+", "-"):
-                i += 1
-                while i < n and (line[i].isdigit() or line[i] == "_"):
-                    i += 1
-            tokens.append(("num", line[start:i]))
-            continue
-        # Operators (3 -> 2 -> 1 ký tự)
-        if i + 3 <= n and line[i:i + 3] in _THREE_OPS:
-            tokens.append(("op", line[i:i + 3]))
-            i += 3
-            continue
-        if i + 2 <= n and line[i:i + 2] in _MULTI_OPS:
-            tokens.append(("op", line[i:i + 2]))
-            i += 2
-            continue
-        if ch in _SINGLE_OPS:
-            tokens.append(("op", ch))
-            i += 1
-            continue
-        # Ký tự lạ (giữ nguyên)
-        tokens.append(("raw", ch))
-        i += 1
-
-    return tokens, block_depth
-
-
-def _is_generic_open(tokens: list, idx: int) -> bool:
-    """Kiểm tra token `<` tại `idx` là mở danh sách generic `<T>` chứ không phải phép so sánh."""
-    if idx == 0:
-        return False
-    prev_k, prev_v = tokens[idx - 1]
-    if prev_k != "id":
-        return False
-    # Kiểm tra phía sau trên cùng dòng có `>` cân bằng trước toán tử so sánh/ngắt câu không
-    depth = 1
-    found_close = False
-    for j in range(idx + 1, len(tokens)):
-        tk, tv = tokens[j]
-        if tk == "op" and tv == "<":
-            depth += 1
-        elif tk == "op" and tv == ">":
-            depth -= 1
-            if depth == 0:
-                found_close = True
-                break
-        elif tk == "op" and tv in (";", "{", "}", "&&", "||", "=", "==", "!=", "<=", ">="):
-            return False
-    if not found_close:
-        return False
-    if prev_v == "slice":
-        return True
-    if idx >= 2:
-        pp_k, pp_v = tokens[idx - 2]
-        if pp_k == "kw" and pp_v in _FMT_GENERIC_PREV_KWS:
-            return True
-        if pp_k == "op" and pp_v in _FMT_GENERIC_PREV_OPS:
-            return True
-    if prev_v[0].isupper():
-        return True
-    return False
-
-
-def _format_tokens_inline(tokens: list) -> str:
-    """Ghép danh sách token của 1 dòng theo chuẩn khoảng trắng của ngôn ngữ G."""
-    out = []
-    angle_depth = 0
-    for idx, (kind, val) in enumerate(tokens):
-        if idx == 0:
-            out.append(val)
-            if kind == "op" and val == "<" and _is_generic_open(tokens, idx):
-                angle_depth += 1
-            continue
-
-        prev_k, prev_v = tokens[idx - 1]
-        prev2 = tokens[idx - 2] if idx >= 2 else (None, None)
-
-        # Kiểm tra unary cho prev và cur
-        def _is_unary_at(pos: int) -> bool:
-            tk, tv = tokens[pos]
-            if tk != "op" or tv not in ("-", "!", "~", "*", "&"):
-                return False
-            if pos == 0:
-                return True
-            pk, pv = tokens[pos - 1]
-            if pk == "op" and pv in _FMT_UNARY_PREV_OPS:
-                return True
-            if pk == "kw" and pv in _FMT_UNARY_PREV_KWS:
-                return True
-            return False
-
-        # Đóng generic `>`?
-        is_generic_close = (kind == "op" and val == ">" and angle_depth > 0)
-        is_generic_open = (kind == "op" and val == "<" and _is_generic_open(tokens, idx))
-
-        need_space = True
-
-        # Comment nối tiếp
-        if kind == "comment":
-            need_space = True
-        elif prev_k in ("comment", "comment_cont"):
-            need_space = True
-        # Toán tử dính liền 2 phía: `.`, `::`, `..`, `..=`
-        elif (kind == "op" and val in (".", "::", "..", "..=")) or (
-            prev_k == "op" and prev_v in (".", "::", "..", "..=")
-        ):
-            need_space = False
-        # Generic `<` / `>`
-        elif is_generic_open or is_generic_close:
-            need_space = False
-        elif prev_k == "op" and prev_v == "<" and angle_depth > 0:
-            need_space = False
-        # Dấu tiền tố dính liền phía sau: `@`, `(`, `[`
-        elif prev_k == "op" and prev_v in ("@", "(", "["):
-            need_space = False
-        # Toán tử 1 ngôi ở prev: `-x`, `!a`, `*u8`, `&x`, `~m`
-        elif _is_unary_at(idx - 1):
-            need_space = False
-        # Dấu hậu tố dính liền phía trước: `)`, `]`, `,`, `;`, `:`, `?`
-        elif kind == "op" and val in (")", "]", ",", ";", ":", "?"):
-            need_space = False
-        # `(`: chỉ có dấu cách trước sau từ khóa điều khiển / toán tử nhị phân
-        elif kind == "op" and val == "(":
-            if prev_k == "kw" and prev_v in _FMT_SPACE_BEFORE_PAREN_KWS:
-                need_space = True
-            elif prev_k == "op" and prev_v in (_FMT_BINARY_OPS | {",", ":", ";", "{"}):
-                need_space = True
-            else:
-                need_space = False
-        # `[`: không có dấu cách sau định danh / `]` / `)` (truy cập chỉ số)
-        elif kind == "op" and val == "[":
-            if prev_k in ("id", "num", "str", "char") or (prev_k == "op" and prev_v in (")", "]")):
-                need_space = False
-            else:
-                need_space = True
-        # `{` / `}` nội dòng
-        elif kind == "op" and val == "}":
-            need_space = not (prev_k == "op" and prev_v == "{")
-        elif kind == "op" and val == "{":
-            need_space = not (prev_k == "op" and prev_v in ("(", "[", "{"))
-        # Trường hợp `prev` là `>` đóng generic ngay trước `(` hoặc `{` hoặc `,` đã xử lý ở trên;
-        # còn trước `id` (vd `slice<u8> x`) thì vẫn cần dấu cách (mặc định True).
-
-        if need_space:
-            out.append(" ")
-        out.append(val)
-
-        if is_generic_open:
-            angle_depth += 1
-        elif is_generic_close:
-            angle_depth -= 1
-
-    return "".join(out)
-
-
-def format_g_source(text: str, tab_size: int = 4, insert_spaces: bool = True) -> str:
-    """Định dạng mã nguồn G chuẩn hóa thụt lề, khoảng trắng, bảo toàn comment và bất biến."""
-    if not text or not text.strip():
-        return ""
-    unit = (" " * max(1, int(tab_size))) if insert_spaces else "\t"
-    raw_lines = text.splitlines()
-    out_lines = []
-    indent = 0
-    block_depth = 0
-    prev_blank = True  # bỏ các dòng trắng ở đầu tệp
-
-    for raw in raw_lines:
-        was_in_block = block_depth > 0
-        if not raw.strip() and not was_in_block:
-            if not prev_blank:
-                out_lines.append("")
-                prev_blank = True
-            continue
-
-        tokens, new_block_depth = _tokenize_fmt_line(raw, block_depth)
-
-        # Dòng thuần phần tiếp theo của block comment đa dòng: giữ nguyên cấu trúc căn lề
-        if was_in_block and (len(tokens) == 1 and tokens[0][0] == "comment_cont"):
-            out_lines.append(raw.rstrip())
-            block_depth = new_block_depth
-            prev_blank = False
-            continue
-
-        # Đếm dấu đóng ở đầu dòng (`}`, `)`, `]`) để giảm thụt lề TRƯỚC khi xuất dòng
-        leading_closes = 0
-        for tk, tv in tokens:
-            if tk == "op" and tv in ("}", ")", "]"):
-                leading_closes += 1
-            else:
-                break
-
-        line_indent = max(0, indent - leading_closes)
-        formatted_body = _format_tokens_inline(tokens)
-        out_lines.append((unit * line_indent) + formatted_body)
-        prev_blank = False
-
-        # Cập nhật mức thụt lề cho dòng kế tiếp từ các dấu mở/đóng còn lại
-        net = 0
-        for pos, (tk, tv) in enumerate(tokens):
-            if pos < leading_closes:
-                continue
-            if tk == "op" and tv in ("{", "(", "["):
-                net += 1
-            elif tk == "op" and tv in ("}", ")", "]"):
-                net -= 1
-        indent = max(0, line_indent + net)
-        block_depth = new_block_depth
-
-    while out_lines and out_lines[-1] == "":
-        out_lines.pop()
-    if not out_lines:
-        return ""
-    return "\n".join(out_lines) + "\n"
 
 
 # ---------- LSP Server ----------
@@ -1940,6 +1848,13 @@ class GLSPServer:
                     "retriggerCharacters": [","],
                 },
                 "documentFormattingProvider": True,
+                "semanticTokensProvider": {
+                    "legend": {
+                        "tokenTypes": list(SEMANTIC_TOKEN_TYPES),
+                        "tokenModifiers": list(SEMANTIC_TOKEN_MODIFIERS),
+                    },
+                    "full": True,
+                },
             },
             "serverInfo": {
                 "name": "glsp",
@@ -2213,6 +2128,17 @@ class GLSPServer:
             "newText": formatted,
         }])
 
+    def handle_semantic_tokens_full(self, req_id, params):
+        td = params.get("textDocument") or {}
+        uri = td.get("uri", "")
+        doc = self.documents.get(uri)
+        idx = self.cached_index.get(uri)
+        if doc is None or idx is None:
+            self.send_response(req_id, {"data": []})
+            return
+        data = idx.semantic_tokens_full(doc["text"])
+        self.send_response(req_id, {"data": data})
+
     def handle_message(self, msg: dict):
         method = msg.get("method")
         req_id = msg.get("id")
@@ -2254,6 +2180,8 @@ class GLSPServer:
             self.handle_signature_help(req_id, params)
         elif method == "textDocument/formatting":
             self.handle_formatting(req_id, params)
+        elif method == "textDocument/semanticTokens/full":
+            self.handle_semantic_tokens_full(req_id, params)
         elif req_id is not None:
             self.send_response(req_id, error={
                 "code": -32601,
