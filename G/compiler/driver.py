@@ -13,10 +13,9 @@ import tempfile
 from .lexer import Lexer, LexError
 from .parser import Parser, ParseError
 from .checker import Checker, CheckError, CheckErrors
-from .codegen import Codegen, CodegenError
 from . import ast_nodes as A
 
-VERSION = "0.27.0"
+VERSION = "0.28.0"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -117,16 +116,18 @@ def has_main(prog):
                for it in prog.items)
 
 
-def compile_to_c(main_path, freestanding=False, no_warnings=False,
-                 warnings_as_errors=False, target=None):
-    """Trả về dict {c, has_main}. Báo lỗi đúng file nguồn (kể cả module import)."""
+def check_program(main_path, freestanding=False, no_warnings=False,
+                  warnings_as_errors=False, target=None):
+    """Chạy toàn bộ frontend dùng chung: parse -> gộp module -> Checker -> memcheck -> cảnh báo."""
     sources = {}
     main_ap = os.path.abspath(main_path)
     prog = build_program(main_path, sources)
     main_src = sources[main_ap][1]
+
     def _to_gerror(e):
         fpath, fsrc = sources.get(e.file or main_ap, (main_path, main_src))
         return GError(fpath, fsrc, e.line, e.col, e.msg, "kiểu/ngữ nghĩa")
+
     ck = Checker(prog, freestanding=freestanding, target=target)
     try:
         ck.check()
@@ -137,9 +138,11 @@ def compile_to_c(main_path, freestanding=False, no_warnings=False,
         raise first
     except CheckError as e:
         raise _to_gerror(e)
+
     from . import memcheck
     memcheck.check_program(prog, ck)
-    # Cảnh báo (không chặn biên dịch): in sau khi checker chạy xong sạch.
+
+    # Cảnh báo (không chặn biên dịch trừ khi bật -W): in sau khi checker chạy xong sạch.
     if ck.warnings and not no_warnings:
         for msg, wline, wcol, wfile in ck.warnings:
             wpath, wsrc = sources.get(wfile or main_ap, (main_path, main_src))
@@ -151,40 +154,16 @@ def compile_to_c(main_path, freestanding=False, no_warnings=False,
             print(f"gc: \033[1;31m{n} cảnh báo bị coi là lỗi\033[0m (-W)",
                   file=sys.stderr)
             sys.exit(1)
-    try:
-        c_code = Codegen(prog).generate()
-    except CodegenError as e:
-        raise GError(main_path, main_src, 0, 0, str(e), "sinh mã")
-    return {"c": c_code, "has_main": has_main(prog), "prog": prog}
+    return prog, ck, main_src
 
 
-def build_ir(main_path, freestanding=False, target=None, optimize=False):
-    """Chạy tới hết checker rồi HẠ sang G-IR. Trả về (ir.Module, prog).
-
-    Tách riêng khỏi compile_to_c: đường sinh mã C mặc định KHÔNG đi qua IR trong
-    giai đoạn chuyển đổi (xem ARCHITECTURE.md §3), nên hai đường độc lập nhau.
-    """
+def build_ir(main_path, freestanding=False, target=None, optimize=False,
+             no_warnings=False, warnings_as_errors=False):
+    """Chạy frontend hợp nhất rồi HẠ sang G-IR. Trả về (ir.Module, prog)."""
     from .irgen import IRGen, IRGenError
-    sources = {}
-    main_ap = os.path.abspath(main_path)
-    prog = build_program(main_path, sources)
-    main_src = sources[main_ap][1]
-
-    def _to_gerror(e):
-        fpath, fsrc = sources.get(e.file or main_ap, (main_path, main_src))
-        return GError(fpath, fsrc, e.line, e.col, e.msg, "kiểu/ngữ nghĩa")
-
-    ck = Checker(prog, freestanding=freestanding, target=target)
-    try:
-        ck.check()
-    except CheckErrors as e:
-        errs = [_to_gerror(x) for x in e.errors]
-        first = errs[0]
-        first.more = errs[1:]
-        raise first
-    except CheckError as e:
-        raise _to_gerror(e)
-
+    prog, ck, main_src = check_program(
+        main_path, freestanding=freestanding, no_warnings=no_warnings,
+        warnings_as_errors=warnings_as_errors, target=target)
     try:
         mod = IRGen(prog, module_name=os.path.basename(main_path),
                     enum_values=ck.enums, target=ck.target).generate()
@@ -668,52 +647,38 @@ def main(argv):
         except _B.BackendError as e:
             print(f"gc: {e}", file=sys.stderr)
             return 1
-        if args.backend == "ir":
-            return emit_ir(args.input, args.freestanding, tgt, args.opt_ir)
-        if _B.get(args.backend).consumes == "ir":
-            # Backend đọc-từ-IR: chạy checker -> hạ IR -> verify -> sinh mã.
-            from . import irverify
-            mod, prog = build_ir(args.input, args.freestanding, tgt,
-                                 args.opt_ir)
-            errs = irverify.verify(mod)
-            if errs:
-                print(f"gc: \033[1;31mIR không hợp lệ:\033[0m {errs[0]}",
-                      file=sys.stderr)
-                return 1
-            try:
-                code = _B.get(args.backend).emit(mod)
-            except _B.BackendError as e:
-                print(f"gc: \033[1;31mlỗi backend {args.backend}:\033[0m {e}",
-                      file=sys.stderr)
-                return 1
-            # Backend LLVM: mã sinh ra là LLVM IR, không phải C. Dịch sang
-            # object bằng llvmlite rồi để linker hệ thống ghép với runtime.
-            if args.backend == "llvm":
-                return build_llvm(args, extra, code, prog, tgt)
-            result = {"c": code, "has_main": has_main(prog), "prog": prog}
-            args._target = tgt
-            if args.emit_c:
-                if args.output:
-                    with open(args.output, "w") as f:
-                        f.write(code)
-                    print(f"gc: đã ghi mã C vào {args.output}")
-                else:
-                    print(code)
-                return 0
-            return build_native(args, extra, result)
         if args.interp:
             return run_interp(args.input, args.freestanding, tgt, args.opt_ir)
-        if args.emit_ir:
+        if args.emit_ir or args.backend == "ir":
             return emit_ir(args.input, args.freestanding, tgt, args.opt_ir)
         if args.verify_ir:
             return verify_ir(args.input, args.freestanding, tgt, args.opt_ir)
         if args.check:
-            compile_to_c(args.input, args.freestanding, args.no_warnings,
-                         args.warnings_as_errors, tgt)  # chạy tới hết checker
+            check_program(args.input, args.freestanding, args.no_warnings,
+                          args.warnings_as_errors, tgt)
             print(f"gc: \033[32mOK\033[0m — không phát hiện lỗi kiểu trong {args.input}")
             return 0
-        result = compile_to_c(args.input, args.freestanding, args.no_warnings,
-                              args.warnings_as_errors, tgt)
+
+        # Mọi backend sinh mã đều đi qua G-IR: frontend -> IRGen -> verify -> emit.
+        from . import irverify
+        mod, prog = build_ir(
+            args.input, args.freestanding, tgt, args.opt_ir,
+            no_warnings=args.no_warnings,
+            warnings_as_errors=args.warnings_as_errors)
+        errs = irverify.verify(mod)
+        if errs:
+            print(f"gc: \033[1;31mIR không hợp lệ:\033[0m {errs[0]}",
+                  file=sys.stderr)
+            return 1
+        try:
+            code = _B.get(args.backend).emit(mod)
+        except _B.BackendError as e:
+            print(f"gc: \033[1;31mlỗi backend {args.backend}:\033[0m {e}",
+                  file=sys.stderr)
+            return 1
+        if args.backend == "llvm":
+            return build_llvm(args, extra, code, prog, tgt)
+        result = {"c": code, "has_main": has_main(prog), "prog": prog}
     except GError as e:
         print(render_diag(e.filename, e.source, e.line, e.col, e.msg, e.phase),
               file=sys.stderr)
