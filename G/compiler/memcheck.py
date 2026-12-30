@@ -22,6 +22,7 @@ from collections import deque
 from dataclasses import dataclass
 
 from . import ir as I
+from .diag import Diagnostic, Span, Label
 
 
 # Trạng thái vòng đời của một vùng nhớ (Region)
@@ -40,6 +41,8 @@ class RegionInfo:
     col: int
     is_heap: bool          # True nếu cấp phát từ heap mặc định (kiểm tra leak)
     in_loop: bool = False  # True nếu cấp phát nằm trong chu trình CFG
+    free_line: int = 0     # vị trí gọi free()/realloc() đầu tiên (cho span phụ)
+    free_col: int = 0
 
 
 def _join_reg_state(s1, s2):
@@ -272,13 +275,13 @@ def check_function(fn: I.Func, escaping_callees: set, emit_warn):
         for p in fn.params:
             temp_hint[p.name] = p.name
 
-        def warn_once(key, msg, line, col):
+        def warn_once(key, msg, line, col, code="", labels=(), notes=()):
             if not report:
                 return
             if key in reported:
                 return
             reported.add(key)
-            emit_warn(msg, line, col, fn.src_file)
+            emit_warn(msg, line, col, fn.src_file, code=code, labels=labels, notes=notes)
 
         def check_uaf(val: I.Value, action_desc: str, line: int, col: int):
             if not report or val is None or val.kind != "temp":
@@ -287,15 +290,21 @@ def check_function(fn: I.Func, escaping_callees: set, emit_warn):
             hint = temp_hint.get(val.name, "")
             for r in regs:
                 st = rs.get(r)
+                info = regions.get(r)
+                sec = []
+                if info is not None and info.free_line > 0:
+                    sec.append(Label(
+                        Span(fn.src_file or "", info.free_line, info.free_col),
+                        "đã giải phóng tại đây",
+                    ))
                 if st == FREED:
                     lbl = _region_label(r, hint)
                     warn_once(
                         ("uaf", line, col, r),
                         f"use-after-free: {action_desc} {lbl} sau khi đã giải phóng",
-                        line, col,
+                        line, col, code="W0201", labels=sec,
                     )
                 elif st == MAYBE_FREED:
-                    info = regions.get(r)
                     # Bỏ qua nếu là vùng nhớ cấp phát trong vòng lặp đã escape (vd linked list)
                     if info and info.in_loop:
                         continue
@@ -303,7 +312,7 @@ def check_function(fn: I.Func, escaping_callees: set, emit_warn):
                     warn_once(
                         ("uaf", line, col, r),
                         f"có thể use-after-free: {action_desc} {lbl} (đã giải phóng trên một nhánh trước đó)",
-                        line, col,
+                        line, col, code="W0204", labels=sec,
                     )
 
         def do_free(ptr_val: I.Value, cname: str, ins: I.Instr):
@@ -325,15 +334,21 @@ def check_function(fn: I.Func, escaping_callees: set, emit_warn):
                 sr[src_slot] = set(regs)
             for r in regs:
                 st = rs.get(r)
+                info = regions.get(r)
+                sec = []
+                if info is not None and info.free_line > 0 and (info.free_line, info.free_col) != (ins.line, ins.col):
+                    sec.append(Label(
+                        Span(fn.src_file or "", info.free_line, info.free_col),
+                        "đã giải phóng trước đó tại đây",
+                    ))
                 if st == FREED:
                     lbl = _region_label(r, hint)
                     warn_once(
                         ("dfree", ins.line, ins.col, r),
                         f"double-free: gọi {cname}() lần hai trên {lbl}",
-                        ins.line, ins.col,
+                        ins.line, ins.col, code="W0202", labels=sec,
                     )
                 elif st == MAYBE_FREED:
-                    info = regions.get(r)
                     # Tránh báo nhầm khi duyệt và free danh sách liên kết trong vòng lặp
                     src_slot = temp_hint.get(f"__slot:{ptr_val.name}") if ptr_val and ptr_val.kind == "temp" else None
                     if not (info and info.in_loop and src_slot in loop_mod_slots):
@@ -341,8 +356,10 @@ def check_function(fn: I.Func, escaping_callees: set, emit_warn):
                         warn_once(
                             ("dfree", ins.line, ins.col, r),
                             f"có thể double-free: gọi {cname}() trên {lbl} (đã giải phóng trên một nhánh trước đó)",
-                            ins.line, ins.col,
+                            ins.line, ins.col, code="W0204", labels=sec,
                         )
+                if info is not None and info.free_line == 0:
+                    info.free_line, info.free_col = ins.line, ins.col
                 rs[r] = FREED
 
         for ins in b.instrs:
@@ -445,6 +462,9 @@ def check_function(fn: I.Func, escaping_callees: set, emit_warn):
                     # realloc tiêu thụ vùng nhớ cũ (không báo leak cho vùng cũ,
                     # và mọi truy cập sau đó qua con trỏ cũ bị coi là UAF)
                     for r in _val_regs(old_ptr, tr):
+                        rinfo = regions.get(r)
+                        if rinfo is not None and rinfo.free_line == 0:
+                            rinfo.free_line, rinfo.free_col = ins.line, ins.col
                         rs[r] = FREED
                     rid = alloc_site_rid[id(ins)]
                     info = regions[rid]
@@ -500,10 +520,17 @@ def check_function(fn: I.Func, escaping_callees: set, emit_warn):
                         info = regions.get(r)
                         if info is not None and info.is_heap:
                             lbl = f"'{info.var_hint}'" if info.var_hint else "vùng nhớ"
+                            ret_line = term.line or (b.instrs[-1].line if b.instrs else 0)
+                            ret_col = term.col or (b.instrs[-1].col if b.instrs else 0)
+                            sec = ([Label(Span(fn.src_file or "", ret_line, ret_col),
+                                          "thoát hàm tại đây mà chưa giải phóng")]
+                                   if ret_line > 0 else [])
                             warn_once(
                                 ("leak", info.line, info.col, r),
                                 f"rò rỉ bộ nhớ: {lbl} được cấp phát nhưng không được giải phóng trước khi thoát hàm",
-                                info.line, info.col,
+                                info.line, info.col, code="W0203", labels=sec,
+                                notes=[f"thêm 'free({info.var_hint})' hoặc 'defer free({info.var_hint})'"
+                                       if info.var_hint else "thêm lời gọi free() hoặc defer free()"],
                             )
 
         return sr, tr, rs
@@ -561,8 +588,21 @@ def check_module(mod: I.Module, checker):
     """Chạy phân tích an toàn bộ nhớ trên toàn bộ module G-IR, gắn cảnh báo vào `checker`."""
     escaping_callees = _collect_escaping_callees(mod)
 
-    def emit_warn(msg, line, col, src_file):
-        checker.warnings.append((msg, line, col, src_file or checker.cur_src_file))
+    def emit_warn(msg, line, col, src_file, code="", labels=(), notes=()):
+        sf = src_file or checker.cur_src_file or ""
+        d = Diagnostic(
+            message=msg,
+            primary=Span(sf, line, col),
+            phase="kiểu/ngữ nghĩa",
+            severity="warning",
+            code=code,
+            labels=list(labels),
+            notes=list(notes),
+        )
+        if hasattr(checker, "warn_diag"):
+            checker.warn_diag(d)
+        else:
+            checker.warnings.append(d)
 
     for fn in mod.funcs:
         check_function(fn, escaping_callees, emit_warn)

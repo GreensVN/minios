@@ -14,8 +14,9 @@ from .lexer import Lexer, LexError
 from .parser import Parser, ParseError
 from .checker import Checker, CheckError, CheckErrors
 from . import ast_nodes as A
+from .diag import Diagnostic, Span, render_text as _render_diag_text
 
-VERSION = "0.29.0"
+VERSION = "0.30.0"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -24,30 +25,40 @@ LIB_DIR = os.path.join(ROOT, "lib")
 
 
 class GError(Exception):
-    """Lỗi biên dịch có thông tin vị trí + file nguồn để chẩn đoán."""
-    def __init__(self, filename, source, line, col, msg, phase):
+    """Lỗi biên dịch có thông tin vị trí + file nguồn + Diagnostic có cấu trúc."""
+    def __init__(self, filename, source, line, col, msg, phase,
+                 code=None, end_col=0, labels=(), notes=(), fixes=(), diag=None):
         self.filename = filename
         self.source = source
         self.line = line
         self.col = col
         self.msg = msg
         self.phase = phase
+        self.diag = diag or Diagnostic(
+            message=msg,
+            primary=Span(filename or "", line, col, line, end_col),
+            phase=phase,
+            severity="error",
+            code=code or "",
+            labels=list(labels),
+            notes=list(notes),
+            fixes=list(fixes),
+        )
 
 
 # ---------- chẩn đoán lỗi đẹp ----------
-def render_diag(filename, source, line, col, msg, phase, kind="lỗi"):
-    RED = "\033[1;31m"; BOLD = "\033[1m"; CYAN = "\033[36m"; RST = "\033[0m"
-    if kind != "lỗi":
-        RED = "\033[1;33m"        # cảnh báo: vàng
-    head = f"{BOLD}{filename}:{line}:{col}:{RST} {RED}{kind} {phase}:{RST} {msg}"
-    lines = (source or "").splitlines()
-    body = ""
-    if 1 <= line <= len(lines):
-        src = lines[line - 1].replace("\t", " ")
-        gutter = f"{line:>5}"
-        body = (f"\n {CYAN}{gutter} |{RST} {src}"
-                f"\n {CYAN}      |{RST} {' ' * max(0, col - 1)}{RED}^{RST}")
-    return head + body
+def render_diag(filename, source, line, col, msg, phase, kind="lỗi", diag=None, sources=None):
+    d = diag or Diagnostic(
+        message=msg,
+        primary=Span(filename or "", line, col),
+        phase=phase,
+        severity="error" if kind == "lỗi" else "warning",
+    )
+    src_map = dict(sources) if sources else {}
+    if filename and source is not None:
+        src_map[os.path.abspath(filename)] = (filename, source)
+        src_map[filename] = (filename, source)
+    return _render_diag_text(d, src_map, color=True)
 
 
 # ---------- nạp module (import) ----------
@@ -72,11 +83,13 @@ def parse_file(path, sources):
     try:
         tokens = Lexer(src, path).tokenize()
     except LexError as e:
-        raise GError(path, src, e.line, e.col, e.msg, "từ vựng")
+        raise GError(path, src, e.line, e.col, e.msg, "từ vựng",
+                     code=getattr(e, "code", None), end_col=getattr(e, "end_col", 0))
     try:
         prog = Parser(tokens, path).parse()
     except ParseError as e:
-        raise GError(path, src, e.line, e.col, e.msg, "cú pháp")
+        raise GError(path, src, e.line, e.col, e.msg, "cú pháp",
+                     code=getattr(e, "code", None), end_col=getattr(e, "end_col", 0))
     return prog, tokens
 
 
@@ -116,20 +129,50 @@ def has_main(prog):
                for it in prog.items)
 
 
+def _norm_warning_diag(w, sources, main_path, main_ap, warnings_as_errors=False):
+    """Chuẩn hóa một cảnh báo (Diagnostic hoặc tuple cũ) thành `Diagnostic`."""
+    if isinstance(w, Diagnostic):
+        wpath, _ = sources.get(w.primary.file or main_ap, (w.primary.file or main_path, ""))
+        sev = "error" if warnings_as_errors else w.severity
+        return Diagnostic(
+            message=w.message,
+            primary=Span(wpath, w.primary.line, w.primary.col, w.primary.end_line, w.primary.end_col),
+            phase=w.phase,
+            severity=sev,
+            code=w.code,
+            labels=list(w.labels),
+            notes=list(w.notes),
+            fixes=list(w.fixes),
+        )
+    msg, wline, wcol, wfile = w
+    wpath, _ = sources.get(wfile or main_ap, (main_path, ""))
+    return Diagnostic(
+        message=msg,
+        primary=Span(wpath, wline, wcol),
+        phase="kiểu/ngữ nghĩa",
+        severity="error" if warnings_as_errors else "warning",
+    )
+
+
 def _emit_warnings(ck, sources, main_path, main_ap, main_src,
-                   no_warnings=False, warnings_as_errors=False):
+                   no_warnings=False, warnings_as_errors=False, diag_sink=None):
     """In cảnh báo từ Checker và G-IR memcheck; dừng biên dịch nếu bật -W."""
     if ck.warnings and not no_warnings:
-        for msg, wline, wcol, wfile in ck.warnings:
-            wpath, wsrc = sources.get(wfile or main_ap, (main_path, main_src))
-            kind = "lỗi" if warnings_as_errors else "cảnh báo"
-            print(render_diag(wpath, wsrc, wline, wcol, msg, "kiểu/ngữ nghĩa",
-                              kind=kind), file=sys.stderr)
+        diags = [_norm_warning_diag(w, sources, main_path, main_ap, warnings_as_errors)
+                 for w in ck.warnings]
+        if diag_sink is not None:
+            diag_sink.extend(diags)
+        else:
+            for d in diags:
+                print(_render_diag_text(d, sources, color=True), file=sys.stderr)
         if warnings_as_errors:
-            n = len(ck.warnings)
-            print(f"gc: \033[1;31m{n} cảnh báo bị coi là lỗi\033[0m (-W)",
-                  file=sys.stderr)
-            sys.exit(1)
+            if diag_sink is None:
+                n = len(diags)
+                print(f"gc: \033[1;31m{n} cảnh báo bị coi là lỗi\033[0m (-W)",
+                      file=sys.stderr)
+                sys.exit(1)
+            return True
+    return False
 
 
 def _run_checker(main_path, freestanding=False, target=None):
@@ -141,7 +184,14 @@ def _run_checker(main_path, freestanding=False, target=None):
 
     def _to_gerror(e):
         fpath, fsrc = sources.get(e.file or main_ap, (main_path, main_src))
-        return GError(fpath, fsrc, e.line, e.col, e.msg, "kiểu/ngữ nghĩa")
+        return GError(
+            fpath, fsrc, e.line, e.col, e.msg, "kiểu/ngữ nghĩa",
+            code=getattr(e, "code", None),
+            end_col=getattr(e, "end_col", 0),
+            labels=getattr(e, "labels", ()),
+            notes=getattr(e, "notes", ()),
+            fixes=getattr(e, "fixes", ()),
+        )
 
     ck = Checker(prog, freestanding=freestanding, target=target)
     try:
@@ -154,6 +204,36 @@ def _run_checker(main_path, freestanding=False, target=None):
     except CheckError as e:
         raise _to_gerror(e)
     return prog, ck, sources, main_ap, main_src
+
+
+def collect_diagnostics(main_path, freestanding=False, target=None,
+                        no_warnings=False, warnings_as_errors=False):
+    """Chạy toàn bộ kiểm tra và trả về `(diags: list[Diagnostic], has_error: bool)`.
+    Dùng cho `--diag-format=json|lsp` và làm điểm vào trực tiếp cho LSP server."""
+    diags = []
+    has_err = False
+    try:
+        from .irgen import IRGen, IRGenError
+        from . import memcheck
+        prog, ck, sources, main_ap, main_src = _run_checker(
+            main_path, freestanding=freestanding, target=target)
+        try:
+            mod = IRGen(prog, module_name=os.path.basename(main_path),
+                        enum_values=ck.enums, target=ck.target).generate()
+        except IRGenError as e:
+            raise GError(main_path, main_src, 0, 0, str(e), "hạ mã IR")
+        memcheck.check_module(mod, ck)
+        if _emit_warnings(ck, sources, main_path, main_ap, main_src,
+                          no_warnings=no_warnings,
+                          warnings_as_errors=warnings_as_errors,
+                          diag_sink=diags):
+            has_err = True
+    except GError as e:
+        has_err = True
+        diags.append(e.diag)
+        for x in getattr(e, "more", []):
+            diags.append(x.diag)
+    return diags, has_err
 
 
 def check_program(main_path, freestanding=False, no_warnings=False,
@@ -615,6 +695,9 @@ def main(argv):
                     help="hạ sang G-IR rồi chạy trình kiểm bất biến IR")
     ap.add_argument("--backend", default="c",
                     help="backend sinh mã: " + ", ".join(_backend_names()))
+    ap.add_argument("--diag-format", choices=("text", "json", "lsp"),
+                    default="text",
+                    help="định dạng chẩn đoán: text (mặc định), json, hoặc lsp")
     ap.add_argument("--debug", action="store_true",
                     help="in traceback đầy đủ khi gặp lỗi nội bộ")
     ap.add_argument("--version", action="version", version=f"gc (ngôn ngữ G) {VERSION}")
@@ -665,6 +748,23 @@ def main(argv):
             return emit_ir(args.input, args.freestanding, tgt, args.opt_ir)
         if args.verify_ir:
             return verify_ir(args.input, args.freestanding, tgt, args.opt_ir)
+        if args.diag_format in ("json", "lsp"):
+            import json
+            diags, has_err = collect_diagnostics(
+                args.input, args.freestanding, tgt,
+                no_warnings=args.no_warnings,
+                warnings_as_errors=args.warnings_as_errors,
+            )
+            payload = {
+                "version": VERSION,
+                "format": args.diag_format,
+                "diagnostics": [
+                    d.to_lsp() if args.diag_format == "lsp" else d.to_dict()
+                    for d in diags
+                ],
+            }
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 1 if has_err else 0
         if args.check:
             check_program(args.input, args.freestanding, args.no_warnings,
                           args.warnings_as_errors, tgt)
@@ -692,11 +792,11 @@ def main(argv):
             return build_llvm(args, extra, code, prog, tgt)
         result = {"c": code, "has_main": has_main(prog), "prog": prog}
     except GError as e:
-        print(render_diag(e.filename, e.source, e.line, e.col, e.msg, e.phase),
+        print(render_diag(e.filename, e.source, e.line, e.col, e.msg, e.phase, diag=e.diag),
               file=sys.stderr)
         more = getattr(e, "more", [])
         for x in more:
-            print(render_diag(x.filename, x.source, x.line, x.col, x.msg, x.phase),
+            print(render_diag(x.filename, x.source, x.line, x.col, x.msg, x.phase, diag=x.diag),
                   file=sys.stderr)
         if more:
             n = len(more) + 1
