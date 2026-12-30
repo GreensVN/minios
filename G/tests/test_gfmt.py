@@ -118,6 +118,49 @@ class TestGFmt(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertIn("không tìm thấy", err.getvalue())
 
+    def test_array_types_and_generic_signatures_spacing(self):
+        messy = (
+            "impl < T, E > Result<T, E> {\n"
+            "fn unwrap_or(self, fallback: T) -> T { return fallback }\n"
+            "}\n"
+            "fn id<T> (v: T) -> T { return v }\n"
+            "fn ca_hai<T: Show + Area> (v: T) -> int { return v.area() }\n"
+            "fn demo(p: *[3] int, xs: [2][3] f64) -> [4] *u8 {\n"
+            "let mut buf: [1024] u8 = [0; 1024]\n"
+            "let ptrs: [3] * int = [null, null, null]\n"
+            "let fns: [2] fn(int) -> int = [inc, sqr]\n"
+            "let sz = sizeof([3][4] int)\n"
+            "let prod = xs[0][1] * 2.0\n"
+            "let cast_v = buf[0] as int\n"
+            "if prod > (cast_v as f64) {\n"
+            "println(\"{}\", id<str> (\"ok\"))\n"
+            "}\n"
+            "return ptrs as [4] * u8\n"
+            "}\n"
+        )
+        expected = (
+            "impl<T, E> Result<T, E> {\n"
+            "    fn unwrap_or(self, fallback: T) -> T { return fallback }\n"
+            "}\n"
+            "fn id<T>(v: T) -> T { return v }\n"
+            "fn ca_hai<T: Show + Area>(v: T) -> int { return v.area() }\n"
+            "fn demo(p: *[3]int, xs: [2][3]f64) -> [4]*u8 {\n"
+            "    let mut buf: [1024]u8 = [0; 1024]\n"
+            "    let ptrs: [3]*int = [null, null, null]\n"
+            "    let fns: [2]fn(int) -> int = [inc, sqr]\n"
+            "    let sz = sizeof([3][4]int)\n"
+            "    let prod = xs[0][1] * 2.0\n"
+            "    let cast_v = buf[0] as int\n"
+            "    if prod > (cast_v as f64) {\n"
+            "        println(\"{}\", id<str>(\"ok\"))\n"
+            "    }\n"
+            "    return ptrs as [4]*u8\n"
+            "}\n"
+        )
+        out = gfmt.format_g_source(messy)
+        self.assertEqual(out, expected)
+        self.assertEqual(gfmt.format_g_source(out), expected)
+
     def test_subprocess_cli_end_to_end(self):
         gfmt_py = os.path.join(ROOT, "tools", "gfmt.py")
         proc = subprocess.run(

@@ -175,7 +175,8 @@ def _is_generic_open(tokens: list, idx: int) -> bool:
     if idx == 0:
         return False
     prev_k, prev_v = tokens[idx - 1]
-    if prev_k != "id":
+    is_impl_kw = (prev_k == "kw" and prev_v == "impl")
+    if prev_k != "id" and not is_impl_kw:
         return False
     depth = 1
     found_close = False
@@ -192,7 +193,7 @@ def _is_generic_open(tokens: list, idx: int) -> bool:
             return False
     if not found_close:
         return False
-    if prev_v == "slice":
+    if is_impl_kw or prev_v == "slice":
         return True
     if idx >= 2:
         pp_k, pp_v = tokens[idx - 2]
@@ -205,15 +206,59 @@ def _is_generic_open(tokens: list, idx: int) -> bool:
     return False
 
 
+_FMT_ARRAY_TYPE_PREV_OPS = {":", "->", "*", ",", "(", "<", "["}
+
+
+def _is_array_type_close(tokens: list, close_idx: int) -> bool:
+    """Kiểm tra `]` tại `close_idx` là dấu đóng kích thước của kiểu mảng `[N]T` (hoặc `[M][N]T`)."""
+    if close_idx <= 0 or tokens[close_idx] != ("op", "]"):
+        return False
+    if close_idx + 1 >= len(tokens):
+        return False
+    nk, nv = tokens[close_idx + 1]
+    if not (nk == "id" or (nk == "kw" and nv == "fn") or (nk == "op" and nv in ("*", "["))):
+        return False
+
+    depth = 1
+    open_idx = -1
+    for j in range(close_idx - 1, -1, -1):
+        tk, tv = tokens[j]
+        if tk == "op" and tv == "]":
+            depth += 1
+        elif tk == "op" and tv == "[":
+            depth -= 1
+            if depth == 0:
+                open_idx = j
+                break
+        elif depth == 1 and tk == "op" and tv in (",", ";"):
+            # Array literal `[a, b]` hoặc `[v; N]`, không phải kiểu mảng `[N]T`
+            return False
+    if open_idx < 0:
+        return False
+    if open_idx == 0:
+        return True
+
+    pk, pv = tokens[open_idx - 1]
+    if pk == "op" and pv == "]":
+        return _is_array_type_close(tokens, open_idx - 1)
+    if pk == "op" and pv in _FMT_ARRAY_TYPE_PREV_OPS:
+        return True
+    if pk == "kw" and pv == "as":
+        return True
+    return False
+
+
 def _format_tokens_inline(tokens: list) -> str:
     """Ghép danh sách token của 1 dòng theo chuẩn khoảng trắng của ngôn ngữ G."""
     out = []
     angle_depth = 0
+    prev_was_generic_close = False
     for idx, (kind, val) in enumerate(tokens):
         if idx == 0:
             out.append(val)
             if kind == "op" and val == "<" and _is_generic_open(tokens, idx):
                 angle_depth += 1
+            prev_was_generic_close = False
             continue
 
         prev_k, prev_v = tokens[idx - 1]
@@ -225,6 +270,8 @@ def _format_tokens_inline(tokens: list) -> str:
             if pos == 0:
                 return True
             pk, pv = tokens[pos - 1]
+            if tv == "*" and pk == "op" and pv == "]" and _is_array_type_close(tokens, pos - 1):
+                return True
             if pk == "op" and pv in _FMT_UNARY_PREV_OPS:
                 return True
             if pk == "kw" and pv in _FMT_UNARY_PREV_KWS:
@@ -250,12 +297,16 @@ def _format_tokens_inline(tokens: list) -> str:
             need_space = False
         elif prev_k == "op" and prev_v in ("@", "(", "["):
             need_space = False
+        elif prev_k == "op" and prev_v == "]" and _is_array_type_close(tokens, idx - 1):
+            need_space = False
         elif _is_unary_at(idx - 1):
             need_space = False
         elif kind == "op" and val in (")", "]", ",", ";", ":", "?"):
             need_space = False
         elif kind == "op" and val == "(":
-            if prev_k == "kw" and prev_v in _FMT_SPACE_BEFORE_PAREN_KWS:
+            if prev_was_generic_close:
+                need_space = False
+            elif prev_k == "kw" and prev_v in _FMT_SPACE_BEFORE_PAREN_KWS:
                 need_space = True
             elif prev_k == "op" and prev_v in (_FMT_BINARY_OPS | {",", ":", ";", "{"}):
                 need_space = True
@@ -279,6 +330,7 @@ def _format_tokens_inline(tokens: list) -> str:
             angle_depth += 1
         elif is_generic_close:
             angle_depth -= 1
+        prev_was_generic_close = is_generic_close
 
     return "".join(out)
 
