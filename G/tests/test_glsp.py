@@ -1,6 +1,7 @@
 """Kiểm thử LSP server (`tools/glsp.py`): JSON-RPC framing,
 publishDiagnostics, quickfix codeAction, hover (GType), definition (nội tệp &
-xuyên tệp import), didChange/didClose và subprocess stdio."""
+xuyên tệp import), completion (biến/hàm/field/method/enum), documentSymbol,
+didChange/didClose và subprocess stdio."""
 
 import io
 import os
@@ -58,6 +59,9 @@ class TestGLSP(unittest.TestCase):
         self.assertIn("quickfix", caps["codeActionProvider"]["codeActionKinds"])
         self.assertTrue(caps["hoverProvider"])
         self.assertTrue(caps["definitionProvider"])
+        self.assertIn(".", caps["completionProvider"]["triggerCharacters"])
+        self.assertIn(":", caps["completionProvider"]["triggerCharacters"])
+        self.assertTrue(caps["documentSymbolProvider"])
         self.assertIsNone(out[1]["result"])
 
     def test_exit_without_shutdown_returns_1(self):
@@ -342,6 +346,188 @@ class TestGLSP(unittest.TestCase):
             self.assertEqual(by_id[1]["uri"], helper_uri)
             self.assertEqual(by_id[1]["range"]["start"]["line"], 0)
             self.assertIn("fn double_it(n: int) -> int", by_id[2]["contents"]["value"])
+
+
+    def test_completion_vars_funcs_dot_and_enum(self):
+        base_src = (
+            "struct Vec2 { x: int, y: int }\n"            # line 0
+            "struct Box { origin: Vec2, size: int }\n"    # line 1
+            "impl Vec2 {\n"                               # line 2
+            "    fn norm(self) -> int {\n"                # line 3
+            "        return self.x + self.y\n"            # line 4
+            "    }\n"                                     # line 5
+            "}\n"                                         # line 6
+            "enum Mode { Fast, Safe }\n"                  # line 7
+            "const MAX_LEN: int = 64\n"                   # line 8
+            "fn make_vec(a: int) -> Vec2 {\n"             # line 9
+            "    return Vec2 { x: a, y: a }\n"            # line 10
+            "}\n"                                         # line 11
+            "fn main() -> int {\n"                        # line 12
+            "    let pt = make_vec(3)\n"                  # line 13
+            "    let bx = Box { origin: pt, size: 10 }\n" # line 14
+            "    let p = alloc(Vec2, 1)\n"                # line 15
+            "    defer free(p)\n"                         # line 16
+            "    return pt.norm() + bx.size\n"            # line 17
+            "}\n"                                         # line 18
+        )
+        # Bản đang gõ dở (có lỗi cú pháp `pt.`, `bx.origin.`, `p.`, `Mode::`, `ma`)
+        # để kiểm tra fallback dùng cached_index khi user đang gõ.
+        typing_src = (
+            "struct Vec2 { x: int, y: int }\n"            # line 0
+            "struct Box { origin: Vec2, size: int }\n"    # line 1
+            "impl Vec2 {\n"                               # line 2
+            "    fn norm(self) -> int {\n"                # line 3
+            "        let t = self.\n"                     # line 4 (col 21 -> sau 'self.')
+            "        return self.x + self.y\n"            # line 5
+            "    }\n"                                     # line 6
+            "}\n"                                         # line 7
+            "enum Mode { Fast, Safe }\n"                  # line 8
+            "const MAX_LEN: int = 64\n"                   # line 9
+            "fn make_vec(a: int) -> Vec2 {\n"             # line 10
+            "    return Vec2 { x: a, y: a }\n"            # line 11
+            "}\n"                                         # line 12
+            "fn main() -> int {\n"                        # line 13
+            "    let pt = make_vec(3)\n"                  # line 14
+            "    let bx = Box { origin: pt, size: 10 }\n" # line 15
+            "    let p = alloc(Vec2, 1)\n"                # line 16
+            "    defer free(p)\n"                         # line 17
+            "    let a = pt.\n"                           # line 18 (col 15 -> 'pt.')
+            "    let b = bx.origin.n\n"                   # line 19 (col 23 -> 'bx.origin.n')
+            "    let c = p.\n"                            # line 20 (col 14 -> '*Vec2' auto-deref)
+            "    let d = Mode::\n"                        # line 21 (col 18 -> 'Mode::')
+            "    let e = ma\n"                            # line 22 (col 14 -> prefix 'ma')
+            "    let f = make_vec(1).\n"                  # line 23 (col 24 -> 'make_vec(1).')
+            "    return 0\n"                              # line 24
+            "}\n"                                         # line 25
+        )
+        with tempfile.TemporaryDirectory() as td:
+            fpath = os.path.join(td, "comp.g")
+            uri = glsp.path_to_uri(fpath)
+
+            def _comp(rid, line, char):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": rid,
+                    "method": "textDocument/completion",
+                    "params": {
+                        "textDocument": {"uri": uri},
+                        "position": {"line": line, "character": char},
+                    },
+                }
+
+            rc, out = self._run_session([
+                {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+                    "textDocument": {"uri": uri, "version": 1, "text": base_src}
+                }},
+                {"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {
+                    "textDocument": {"uri": uri, "version": 2},
+                    "contentChanges": [{"text": typing_src}],
+                }},
+                _comp(1, 18, 15),  # pt. -> x, y, norm
+                _comp(2, 19, 23),  # bx.origin.n -> norm
+                _comp(3, 20, 14),  # p. (*Vec2) -> x, y, norm
+                _comp(4, 21, 18),  # Mode:: -> Fast, Safe
+                _comp(5, 22, 14),  # ma -> make_vec, main, MAX_LEN, match
+                _comp(6, 4, 21),   # self. trong impl Vec2 -> x, y, norm
+                _comp(7, 23, 24),  # make_vec(1). -> x, y, norm
+                {"jsonrpc": "2.0", "id": 99, "method": "shutdown"},
+                {"jsonrpc": "2.0", "method": "exit"},
+            ])
+            self.assertEqual(rc, 0)
+            by_id = {m["id"]: m["result"] for m in out if "id" in m}
+
+            def _labels(rid):
+                return {it["label"]: it for it in by_id[rid]["items"]}
+
+            m1 = _labels(1)
+            self.assertEqual(set(m1.keys()), {"x", "y", "norm"})
+            self.assertEqual(m1["x"]["kind"], glsp.COMP_FIELD)
+            self.assertEqual(m1["norm"]["kind"], glsp.COMP_METHOD)
+
+            m2 = _labels(2)
+            self.assertEqual(set(m2.keys()), {"norm"})
+
+            m3 = _labels(3)
+            self.assertEqual(set(m3.keys()), {"x", "y", "norm"})
+
+            m4 = _labels(4)
+            self.assertEqual(set(m4.keys()), {"Fast", "Safe"})
+            self.assertEqual(m4["Fast"]["kind"], glsp.COMP_ENUM_MEMBER)
+
+            m5 = _labels(5)
+            self.assertIn("make_vec", m5)
+            self.assertIn("main", m5)
+            self.assertIn("MAX_LEN", m5)
+            self.assertIn("match", m5)
+            self.assertEqual(m5["make_vec"]["kind"], glsp.COMP_FUNCTION)
+            self.assertEqual(m5["MAX_LEN"]["kind"], glsp.COMP_CONSTANT)
+
+            m6 = _labels(6)
+            self.assertEqual(set(m6.keys()), {"x", "y", "norm"})
+
+            m7 = _labels(7)
+            self.assertEqual(set(m7.keys()), {"x", "y", "norm"})
+
+    def test_document_symbol_hierarchy_and_excludes_imports(self):
+        with tempfile.TemporaryDirectory() as td:
+            helper_path = os.path.join(td, "helper.g")
+            main_path = os.path.join(td, "main.g")
+            with open(helper_path, "w", encoding="utf-8") as f:
+                f.write("fn imported_fn(n: int) -> int {\n    return n + 1\n}\n")
+            main_src = (
+                'import "helper"\n'
+                "const VER: int = 1\n"
+                "struct Point { x: int, y: int }\n"
+                "impl Point {\n"
+                "    fn sum(self) -> int {\n"
+                "        return self.x + self.y\n"
+                "    }\n"
+                "}\n"
+                "enum Dir { Up, Down }\n"
+                "fn main() -> int {\n"
+                "    let p = Point { x: 1, y: 2 }\n"
+                "    return imported_fn(p.sum()) + VER\n"
+                "}\n"
+            )
+            main_uri = glsp.path_to_uri(main_path)
+
+            rc, out = self._run_session([
+                {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+                    "textDocument": {"uri": main_uri, "version": 1, "text": main_src}
+                }},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "textDocument/documentSymbol",
+                    "params": {"textDocument": {"uri": main_uri}},
+                },
+                {"jsonrpc": "2.0", "id": 2, "method": "shutdown"},
+                {"jsonrpc": "2.0", "method": "exit"},
+            ])
+            self.assertEqual(rc, 0)
+            syms = next(m["result"] for m in out if m.get("id") == 1)
+            by_name = {s["name"]: s for s in syms}
+
+            # Không được lẫn ký hiệu từ tệp import
+            self.assertNotIn("imported_fn", by_name)
+
+            self.assertIn("VER", by_name)
+            self.assertEqual(by_name["VER"]["kind"], glsp.SYM_CONSTANT)
+
+            self.assertIn("Point", by_name)
+            self.assertEqual(by_name["Point"]["kind"], glsp.SYM_STRUCT)
+            self.assertEqual([c["name"] for c in by_name["Point"]["children"]], ["x", "y"])
+
+            self.assertIn("impl Point", by_name)
+            self.assertEqual([c["name"] for c in by_name["impl Point"]["children"]], ["sum"])
+            self.assertEqual(by_name["impl Point"]["children"][0]["kind"], glsp.SYM_METHOD)
+
+            self.assertIn("Dir", by_name)
+            self.assertEqual(by_name["Dir"]["kind"], glsp.SYM_ENUM)
+            self.assertEqual([c["name"] for c in by_name["Dir"]["children"]], ["Up", "Down"])
+
+            self.assertIn("main", by_name)
+            self.assertEqual(by_name["main"]["kind"], glsp.SYM_FUNCTION)
 
     def test_subprocess_stdio_end_to_end(self):
         glsp_py = os.path.join(ROOT, "tools", "glsp.py")

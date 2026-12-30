@@ -13,6 +13,8 @@ TÍNH NĂNG HỖ TRỢ
 - `textDocument/codeAction` (trả về `quickfix` từ `FixIt`, vd đổi tên biến không dùng thành `_x`)
 - `textDocument/hover` (hiển thị kiểu `GType` suy luận và chữ ký hàm/struct/enum/field/method)
 - `textDocument/definition` (nhảy tới khai báo hàm, struct, field, method, enum, hằng, biến cục bộ, kể cả xuyên file `import`)
+- `textDocument/completion` (gợi ý biến, tham số, hàm, struct/enum/const, từ khóa, field/method sau `.` và variant sau `::`)
+- `textDocument/documentSymbol` (cây outline phân cấp hàm, struct/field, impl/method, enum/variant, trait, const/global)
 
 CÁCH DÙNG
 =========
@@ -170,13 +172,122 @@ def _fmt_fn_sig(fn: A.Function, recv: str = None) -> str:
     return f"{prefix} {name}{tparams}({', '.join(params)}) -> {ret_s}"
 
 
-# ---------- Symbol & Type Index (cho Hover & Go-to-Definition) ----------
+# ---------- LSP Kind constants & helpers ----------
+
+# LSP 3.17 CompletionItemKind
+COMP_METHOD = 2
+COMP_FUNCTION = 3
+COMP_FIELD = 5
+COMP_VARIABLE = 6
+COMP_INTERFACE = 8
+COMP_ENUM = 13
+COMP_KEYWORD = 14
+COMP_ENUM_MEMBER = 20
+COMP_CONSTANT = 21
+COMP_STRUCT = 22
+
+# LSP 3.17 SymbolKind
+SYM_NAMESPACE = 3
+SYM_METHOD = 6
+SYM_FIELD = 8
+SYM_ENUM = 10
+SYM_INTERFACE = 11
+SYM_FUNCTION = 12
+SYM_VARIABLE = 13
+SYM_CONSTANT = 14
+SYM_ENUM_MEMBER = 22
+SYM_STRUCT = 23
+
+_G_KEYWORDS = (
+    "fn", "let", "mut", "const", "struct", "enum", "impl", "trait",
+    "if", "else", "while", "for", "in", "loop", "match", "return",
+    "defer", "import", "extern", "comptime", "true", "false", "null",
+    "alloc", "free", "realloc", "sizeof",
+)
+
+
+def _strip_type_name(tstr: str) -> str:
+    """Rút gọn tên kiểu cơ sở (bỏ `*`, `mut `, và đối số generic `<...>`)."""
+    s = (tstr or "").strip()
+    while s.startswith("*"):
+        s = s[1:].strip()
+    if s.startswith("mut "):
+        s = s[4:].strip()
+    if "<" in s and not s.startswith("slice<"):
+        s = s.split("<", 1)[0].strip()
+    return s
+
+
+def _pos_lt(a: dict, b: dict) -> bool:
+    return (a["line"], a["character"]) < (b["line"], b["character"])
+
+
+def _union_range(r1: dict, r2: dict) -> dict:
+    start = r1["start"] if _pos_lt(r1["start"], r2["start"]) else r2["start"]
+    end = r2["end"] if _pos_lt(r1["end"], r2["end"]) else r1["end"]
+    return {"start": dict(start), "end": dict(end)}
+
+
+def _line_range(start_line1: int, start_col1: int, end_line1: int, end_col1: int) -> dict:
+    sl = max(0, (start_line1 or 1) - 1)
+    sc = max(0, (start_col1 or 1) - 1)
+    el = max(sl, (end_line1 or start_line1 or 1) - 1)
+    ec = max(0, (end_col1 or 1) - 1)
+    if el == sl and ec < sc:
+        ec = sc
+    return {
+        "start": {"line": sl, "character": sc},
+        "end": {"line": el, "character": ec},
+    }
+
+
+def _extract_receiver_chain(before_dot: str) -> list:
+    """Trích chuỗi biểu thức receiver trước dấu `.` thành danh sách segment.
+    Ví dụ: `let x = pt` -> `['pt']`; `a.b().c` -> `['a', 'b', 'c']`."""
+    s = before_dot.rstrip()
+    if not s:
+        return []
+    segments = []
+    i = len(s) - 1
+    while i >= 0:
+        # Bỏ qua lời gọi hàm `(...)` nếu có ở cuối segment
+        if s[i] == ")":
+            depth = 1
+            i -= 1
+            while i >= 0 and depth > 0:
+                if s[i] == ")":
+                    depth += 1
+                elif s[i] == "(":
+                    depth -= 1
+                i -= 1
+            while i >= 0 and s[i] in " \t":
+                i -= 1
+        end = i + 1
+        while i >= 0 and _is_ident_char(s[i]):
+            i -= 1
+        seg = s[i + 1:end]
+        if not seg:
+            break
+        segments.append(seg)
+        while i >= 0 and s[i] in " \t":
+            i -= 1
+        if i >= 0 and s[i] == "." and not (i > 0 and s[i - 1] == "."):
+            i -= 1
+            while i >= 0 and s[i] in " \t":
+                i -= 1
+            continue
+        break
+    segments.reverse()
+    return segments
+
+
+# ---------- Symbol & Type Index (Hover, Definition, Completion, DocumentSymbol) ----------
 
 class SymbolInfo:
-    __slots__ = ("name", "kind", "hover", "file", "line", "col", "end_col")
+    __slots__ = ("name", "kind", "hover", "file", "line", "col", "end_col", "gtype")
 
     def __init__(self, name: str, kind: str, hover: str,
-                 file: str, line: int, col: int, end_col: int = 0):
+                 file: str, line: int, col: int, end_col: int = 0, gtype: str = ""):
         self.name = name
         self.kind = kind
         self.hover = hover
@@ -184,6 +295,7 @@ class SymbolInfo:
         self.line = line
         self.col = col
         self.end_col = end_col or (col + len(name) if col > 0 else 0)
+        self.gtype = gtype
 
     def to_lsp_location(self) -> dict:
         sp = Span(self.file, self.line, self.col, self.line, self.end_col)
@@ -211,11 +323,15 @@ class DocumentIndex:
 
     def __init__(self, real_path: str):
         self.real_path = real_path
-        self.top_defs = {}      # name -> SymbolInfo
-        self.fields = {}        # (struct_name, field_name) -> SymbolInfo
-        self.methods = {}       # (struct_name, method_name) -> SymbolInfo
-        self.enum_variants = {} # (enum_name, variant_name) -> SymbolInfo
-        self.scopes = []        # list[FunctionScope] cho tệp hiện tại
+        self.top_defs = {}       # name -> SymbolInfo
+        self.fields = {}         # (struct_name, field_name) -> SymbolInfo
+        self.methods = {}        # (struct_name, method_name) -> SymbolInfo
+        self.enum_variants = {}  # (enum_name, variant_name) -> SymbolInfo
+        self.struct_fields = {}  # struct_name -> list[SymbolInfo]
+        self.struct_methods = {} # struct_name -> list[SymbolInfo]
+        self.enum_map = {}       # enum_name -> list[SymbolInfo]
+        self.scopes = []         # list[FunctionScope] cho tệp hiện tại
+        self.doc_symbols = []    # list[dict] LSP DocumentSymbol cho tệp hiện tại
 
     @classmethod
     def build(cls, prog: A.Program, tmp_ap: str, real_path: str) -> "DocumentIndex":
@@ -225,64 +341,6 @@ class DocumentIndex:
         def _f(item) -> str:
             return _remap_path(getattr(item, "src_file", "") or real_path, tmp_ap, real_path)
 
-        # 1. Thu thập tất cả khai báo cấp cao (kể cả từ module import)
-        for it in prog.items:
-            fpath = _f(it)
-            if isinstance(it, A.Function):
-                idx.top_defs[it.name] = SymbolInfo(
-                    it.name, "function", _fmt_fn_sig(it), fpath, it.line, it.col
-                )
-            elif isinstance(it, A.StructDef):
-                f_strs = [f"{f.name}: {_fmt_type_node(f.type)}" for f in it.fields]
-                tparams = f"<{', '.join(it.type_params)}>" if it.type_params else ""
-                sig = f"struct {it.name}{tparams} {{ {', '.join(f_strs)} }}"
-                idx.top_defs[it.name] = SymbolInfo(
-                    it.name, "struct", sig, fpath, it.line, it.col
-                )
-                for f in it.fields:
-                    ft = _fmt_type_node(f.type)
-                    fline = f.type.line if (f.type and f.type.line) else it.line
-                    fcol = f.type.col if (f.type and f.type.col) else it.col
-                    idx.fields[(it.name, f.name)] = SymbolInfo(
-                        f.name, "field", f"(field) {it.name}.{f.name}: {ft}",
-                        fpath, fline, fcol
-                    )
-            elif isinstance(it, A.EnumDef):
-                vs = [v[0] if isinstance(v, tuple) else str(v) for v in it.variants]
-                sig = f"enum {it.name} {{ {', '.join(vs)} }}"
-                idx.top_defs[it.name] = SymbolInfo(
-                    it.name, "enum", sig, fpath, it.line, it.col
-                )
-                for v in it.variants:
-                    vname = v[0] if isinstance(v, tuple) else str(v)
-                    idx.enum_variants[(it.name, vname)] = SymbolInfo(
-                        vname, "enum_variant", f"{it.name}::{vname}: {it.name}",
-                        fpath, it.line, it.col
-                    )
-            elif isinstance(it, A.TraitDef):
-                ms = [m.name for m in it.methods]
-                sig = f"trait {it.name} {{ {', '.join(ms)} }}"
-                idx.top_defs[it.name] = SymbolInfo(
-                    it.name, "trait", sig, fpath, it.line, it.col
-                )
-            elif isinstance(it, A.GlobalVar):
-                gt = (getattr(it, "var_type", None)
-                      or (it.type.resolved if it.type and it.type.resolved else None)
-                      or getattr(it.value, "gtype", None))
-                tstr = str(gt) if gt is not None else _fmt_type_node(it.type)
-                kw = "const" if it.is_const else ("let mut" if it.mutable else "let")
-                idx.top_defs[it.name] = SymbolInfo(
-                    it.name, "const" if it.is_const else "global",
-                    f"{kw} {it.name}: {tstr}", fpath, it.line, it.col
-                )
-            elif isinstance(it, A.Impl):
-                for m in it.methods:
-                    sig = _fmt_fn_sig(m, recv=it.struct)
-                    idx.methods[(it.struct, m.name)] = SymbolInfo(
-                        m.name, "method", sig, fpath, m.line, m.col
-                    )
-
-        # 2. Lập chỉ mục phạm vi hàm & biến cục bộ + biểu thức cho tệp hiện tại
         def _max_line(node, cur_max: int) -> int:
             ln = getattr(node, "line", 0) or 0
             if ln > cur_max:
@@ -302,7 +360,206 @@ class DocumentIndex:
                         cur_max = _max_line(v, cur_max)
             return cur_max
 
-        def _index_function(fn: A.Function, fpath: str):
+        def _sel_range(line1: int, col1: int, name: str) -> dict:
+            c1 = col1 or 1
+            return _line_range(line1 or 1, c1, line1 or 1, c1 + max(len(name), 1))
+
+        # 1. Thu thập tất cả khai báo cấp cao (kể cả từ module import) & dựng DocumentSymbol
+        for it in prog.items:
+            fpath = _f(it)
+            in_cur = bool(real_ap and os.path.abspath(fpath) == real_ap)
+
+            if isinstance(it, A.Function):
+                sig = _fmt_fn_sig(it)
+                ret_t = _fmt_type_node(it.ret)
+                idx.top_defs[it.name] = SymbolInfo(
+                    it.name, "function", sig, fpath, it.line, it.col, gtype=ret_t
+                )
+                if in_cur:
+                    end_ln = _max_line(it.body, it.line) + 1 if it.body is not None else it.line
+                    sel = _sel_range(it.line, it.col, it.name)
+                    rng = _union_range(sel, _line_range(it.line, it.col, end_ln, 1))
+                    idx.doc_symbols.append({
+                        "name": it.name,
+                        "detail": sig,
+                        "kind": SYM_FUNCTION,
+                        "range": rng,
+                        "selectionRange": sel,
+                    })
+            elif isinstance(it, A.StructDef):
+                f_strs = [f"{f.name}: {_fmt_type_node(f.type)}" for f in it.fields]
+                tparams = f"<{', '.join(it.type_params)}>" if it.type_params else ""
+                sig = f"struct {it.name}{tparams} {{ {', '.join(f_strs)} }}"
+                idx.top_defs[it.name] = SymbolInfo(
+                    it.name, "struct", sig, fpath, it.line, it.col, gtype=it.name
+                )
+                f_list = idx.struct_fields.setdefault(it.name, [])
+                child_syms = []
+                for f in it.fields:
+                    ft = _fmt_type_node(f.type)
+                    fline = f.type.line if (f.type and f.type.line) else it.line
+                    fcol = f.type.col if (f.type and f.type.col) else it.col
+                    fsym = SymbolInfo(
+                        f.name, "field", f"(field) {it.name}.{f.name}: {ft}",
+                        fpath, fline, fcol, gtype=ft
+                    )
+                    idx.fields[(it.name, f.name)] = fsym
+                    f_list.append(fsym)
+                    if in_cur:
+                        fsel = _sel_range(fline, fcol, f.name)
+                        child_syms.append({
+                            "name": f.name,
+                            "detail": ft,
+                            "kind": SYM_FIELD,
+                            "range": fsel,
+                            "selectionRange": fsel,
+                        })
+                if in_cur:
+                    sel = _sel_range(it.line, it.col, it.name)
+                    rng = sel
+                    for ch in child_syms:
+                        rng = _union_range(rng, ch["range"])
+                    ds = {
+                        "name": it.name,
+                        "detail": sig,
+                        "kind": SYM_STRUCT,
+                        "range": rng,
+                        "selectionRange": sel,
+                    }
+                    if child_syms:
+                        ds["children"] = child_syms
+                    idx.doc_symbols.append(ds)
+            elif isinstance(it, A.EnumDef):
+                vs = [v[0] if isinstance(v, tuple) else str(v) for v in it.variants]
+                sig = f"enum {it.name} {{ {', '.join(vs)} }}"
+                idx.top_defs[it.name] = SymbolInfo(
+                    it.name, "enum", sig, fpath, it.line, it.col, gtype=it.name
+                )
+                v_list = idx.enum_map.setdefault(it.name, [])
+                child_syms = []
+                for v in it.variants:
+                    vname = v[0] if isinstance(v, tuple) else str(v)
+                    vsym = SymbolInfo(
+                        vname, "enum_variant", f"{it.name}::{vname}: {it.name}",
+                        fpath, it.line, it.col, gtype=it.name
+                    )
+                    idx.enum_variants[(it.name, vname)] = vsym
+                    v_list.append(vsym)
+                    if in_cur:
+                        vsel = _sel_range(it.line, it.col, vname)
+                        child_syms.append({
+                            "name": vname,
+                            "detail": it.name,
+                            "kind": SYM_ENUM_MEMBER,
+                            "range": vsel,
+                            "selectionRange": vsel,
+                        })
+                if in_cur:
+                    sel = _sel_range(it.line, it.col, it.name)
+                    rng = sel
+                    for ch in child_syms:
+                        rng = _union_range(rng, ch["range"])
+                    ds = {
+                        "name": it.name,
+                        "detail": sig,
+                        "kind": SYM_ENUM,
+                        "range": rng,
+                        "selectionRange": sel,
+                    }
+                    if child_syms:
+                        ds["children"] = child_syms
+                    idx.doc_symbols.append(ds)
+            elif isinstance(it, A.TraitDef):
+                ms = [m.name for m in it.methods]
+                sig = f"trait {it.name} {{ {', '.join(ms)} }}"
+                idx.top_defs[it.name] = SymbolInfo(
+                    it.name, "trait", sig, fpath, it.line, it.col, gtype=it.name
+                )
+                if in_cur:
+                    sel = _sel_range(it.line, it.col, it.name)
+                    child_syms = []
+                    for m in it.methods:
+                        msel = _sel_range(m.line or it.line, m.col or it.col, m.name)
+                        child_syms.append({
+                            "name": m.name,
+                            "detail": _fmt_fn_sig(m),
+                            "kind": SYM_METHOD,
+                            "range": msel,
+                            "selectionRange": msel,
+                        })
+                    rng = sel
+                    for ch in child_syms:
+                        rng = _union_range(rng, ch["range"])
+                    ds = {
+                        "name": it.name,
+                        "detail": sig,
+                        "kind": SYM_INTERFACE,
+                        "range": rng,
+                        "selectionRange": sel,
+                    }
+                    if child_syms:
+                        ds["children"] = child_syms
+                    idx.doc_symbols.append(ds)
+            elif isinstance(it, A.GlobalVar):
+                gt = (getattr(it, "var_type", None)
+                      or (it.type.resolved if it.type and it.type.resolved else None)
+                      or getattr(it.value, "gtype", None))
+                tstr = str(gt) if gt is not None else _fmt_type_node(it.type)
+                kw = "const" if it.is_const else ("let mut" if it.mutable else "let")
+                idx.top_defs[it.name] = SymbolInfo(
+                    it.name, "const" if it.is_const else "global",
+                    f"{kw} {it.name}: {tstr}", fpath, it.line, it.col, gtype=tstr
+                )
+                if in_cur:
+                    sel = _sel_range(it.line, it.col, it.name)
+                    idx.doc_symbols.append({
+                        "name": it.name,
+                        "detail": tstr,
+                        "kind": SYM_CONSTANT if it.is_const else SYM_VARIABLE,
+                        "range": sel,
+                        "selectionRange": sel,
+                    })
+            elif isinstance(it, A.Impl):
+                m_list = idx.struct_methods.setdefault(it.struct, [])
+                child_syms = []
+                for m in it.methods:
+                    sig = _fmt_fn_sig(m, recv=it.struct)
+                    ret_t = _fmt_type_node(m.ret)
+                    msym = SymbolInfo(
+                        m.name, "method", sig, fpath, m.line, m.col, gtype=ret_t
+                    )
+                    idx.methods[(it.struct, m.name)] = msym
+                    m_list.append(msym)
+                    if in_cur:
+                        mend_ln = _max_line(m.body, m.line) + 1 if m.body is not None else m.line
+                        msel = _sel_range(m.line, m.col, m.name)
+                        mrng = _union_range(msel, _line_range(m.line, m.col, mend_ln, 1))
+                        child_syms.append({
+                            "name": m.name,
+                            "detail": sig,
+                            "kind": SYM_METHOD,
+                            "range": mrng,
+                            "selectionRange": msel,
+                        })
+                if in_cur:
+                    trait_name = getattr(it, "trait", None)
+                    impl_label = f"impl {trait_name} for {it.struct}" if trait_name else f"impl {it.struct}"
+                    sel = _sel_range(it.line, it.col, it.struct)
+                    rng = sel
+                    for ch in child_syms:
+                        rng = _union_range(rng, ch["range"])
+                    ds = {
+                        "name": impl_label,
+                        "kind": SYM_NAMESPACE,
+                        "range": rng,
+                        "selectionRange": sel,
+                    }
+                    if child_syms:
+                        ds["children"] = child_syms
+                    idx.doc_symbols.append(ds)
+
+        # 2. Lập chỉ mục phạm vi hàm & biến cục bộ + biểu thức cho tệp hiện tại
+        def _index_function(fn: A.Function, fpath: str, recv_struct: str = None):
             if os.path.abspath(fpath) != real_ap or fn.body is None:
                 return
             end_ln = _max_line(fn.body, fn.line) + 1
@@ -310,12 +567,14 @@ class DocumentIndex:
 
             for p in fn.params:
                 pt = _fmt_type_node(p.type)
+                if p.name == "self" and recv_struct and pt in ("void", "?", ""):
+                    pt = recv_struct
                 mut_s = "mut " if p.mutable else ""
                 pline = p.type.line if (p.type and p.type.line) else fn.line
                 pcol = p.type.col if (p.type and p.type.col) else fn.col
                 scope.locals.append(SymbolInfo(
                     p.name, "param", f"(param) {mut_s}{p.name}: {pt}",
-                    fpath, pline, pcol
+                    fpath, pline, pcol, gtype=pt
                 ))
 
             def _walk_expr(e):
@@ -384,13 +643,13 @@ class DocumentIndex:
                         kw = "const" if st.is_const else ("let mut" if st.mutable else "let")
                         scope.locals.append(SymbolInfo(
                             st.name, "var", f"{kw} {st.name}: {tstr}",
-                            fpath, st.line, st.col
+                            fpath, st.line, st.col, gtype=tstr
                         ))
                         _walk_expr(st.value)
                     elif isinstance(st, A.For):
                         scope.locals.append(SymbolInfo(
                             st.var, "var", f"let {st.var}: int",
-                            fpath, st.line, st.col
+                            fpath, st.line, st.col, gtype="int"
                         ))
                         _walk_expr(st.start)
                         _walk_expr(st.end)
@@ -402,7 +661,7 @@ class DocumentIndex:
                         kw = "for mut" if st.mutable else "for"
                         scope.locals.append(SymbolInfo(
                             st.var, "var", f"{kw} {st.var}: {tstr}",
-                            fpath, st.line, st.col
+                            fpath, st.line, st.col, gtype=tstr
                         ))
                         _walk_expr(st.iterable)
                         _walk_stmts(st.body)
@@ -441,7 +700,7 @@ class DocumentIndex:
                 _index_function(it, fpath)
             elif isinstance(it, A.Impl):
                 for m in it.methods:
-                    _index_function(m, fpath)
+                    _index_function(m, fpath, recv_struct=it.struct)
 
         return idx
 
@@ -462,6 +721,177 @@ class DocumentIndex:
             if s.name == name:
                 return s
         return None
+
+    def _resolve_chain_type(self, segments: list, scope, line1: int) -> str:
+        """Suy luận tên kiểu cơ sở của chuỗi receiver (vd `['pt']`, `['box', 'origin']`)."""
+        if not segments:
+            return ""
+        head = segments[0]
+        cur_type = ""
+        if scope is not None:
+            loc = self._find_local(scope, head, line1)
+            if loc is not None and loc.gtype:
+                cur_type = loc.gtype
+        if not cur_type and head in self.top_defs:
+            cur_type = self.top_defs[head].gtype
+        if not cur_type and scope is not None:
+            for _, _, ename, gt_s, _ in scope.expr_hits:
+                if ename == head and gt_s:
+                    cur_type = gt_s
+                    break
+        cur_type = _strip_type_name(cur_type)
+        for seg in segments[1:]:
+            if not cur_type:
+                return ""
+            if (cur_type, seg) in self.fields:
+                cur_type = _strip_type_name(self.fields[(cur_type, seg)].gtype)
+            elif (cur_type, seg) in self.methods:
+                cur_type = _strip_type_name(self.methods[(cur_type, seg)].gtype)
+            else:
+                return ""
+        return cur_type
+
+    def complete_at(self, text: str, line0: int, char0: int) -> list:
+        """Tạo danh sách `CompletionItem` tại vị trí LSP (0-based)."""
+        lines = text.splitlines()
+        if not (0 <= line0 < len(lines)):
+            return []
+        line_txt = lines[line0]
+        col = min(max(char0, 0), len(line_txt))
+        before = line_txt[:col]
+
+        # Tách phần tiền tố định danh đang gõ dở
+        p_start = col
+        while p_start > 0 and _is_ident_char(before[p_start - 1]):
+            p_start -= 1
+        prefix = before[p_start:col]
+        prefix_lo = prefix.lower()
+
+        def _match(name: str) -> bool:
+            return not prefix_lo or name.lower().startswith(prefix_lo)
+
+        # Kiểm tra toán tử trước tiền tố (`.` hoặc `::`)
+        j = p_start - 1
+        while j >= 0 and before[j] in " \t":
+            j -= 1
+
+        line1 = line0 + 1
+        scope = self._enclosing_scope(line1)
+        # Khi người dùng thêm dòng mới ngay trong hàm ở bản chưa parse được,
+        # nới lỏng biên tìm scope gần nhất ngay trên dòng con trỏ.
+        if scope is None and self.scopes:
+            above = [sc for sc in self.scopes if sc.start_line <= line1]
+            if above:
+                scope = max(above, key=lambda sc: sc.start_line)
+
+        # 1. Hoàn thiện biến thể enum sau `::`
+        if j >= 1 and before[j - 1:j + 1] == "::":
+            k = j - 2
+            while k >= 0 and before[k] in " \t":
+                k -= 1
+            e_end = k + 1
+            while k >= 0 and _is_ident_char(before[k]):
+                k -= 1
+            ename = before[k + 1:e_end]
+            items = []
+            for sym in self.enum_map.get(ename, []):
+                if _match(sym.name):
+                    items.append({
+                        "label": sym.name,
+                        "kind": COMP_ENUM_MEMBER,
+                        "detail": sym.hover,
+                        "sortText": f"0_{sym.name}",
+                    })
+            return items
+
+        # 2. Hoàn thiện field & method sau `.`
+        if j >= 0 and before[j] == "." and not (j > 0 and before[j - 1] == "."):
+            segments = _extract_receiver_chain(before[:j])
+            owner = self._resolve_chain_type(segments, scope, line1)
+            items = []
+            seen = set()
+            if owner:
+                for fsym in self.struct_fields.get(owner, []):
+                    if fsym.name not in seen and _match(fsym.name):
+                        seen.add(fsym.name)
+                        items.append({
+                            "label": fsym.name,
+                            "kind": COMP_FIELD,
+                            "detail": fsym.hover,
+                            "sortText": f"0_{fsym.name}",
+                        })
+                for msym in self.struct_methods.get(owner, []):
+                    if msym.name not in seen and _match(msym.name):
+                        seen.add(msym.name)
+                        items.append({
+                            "label": msym.name,
+                            "kind": COMP_METHOD,
+                            "detail": msym.hover,
+                            "sortText": f"1_{msym.name}",
+                        })
+                # Thuộc tính tích hợp của str / slice<T>
+                if owner == "str" or owner.startswith("slice<"):
+                    for prop, ptype in (("len", "int"), ("ptr", "*u8" if owner == "str" else "ptr")):
+                        if prop not in seen and _match(prop):
+                            seen.add(prop)
+                            items.append({
+                                "label": prop,
+                                "kind": COMP_FIELD,
+                                "detail": f"(field) {owner}.{prop}: {ptype}",
+                                "sortText": f"0_{prop}",
+                            })
+            return items
+
+        # 3. Hoàn thiện định danh chung: biến cục bộ/tham số, khai báo cấp cao, từ khóa
+        items = []
+        seen = set()
+
+        if scope is not None:
+            # Ưu tiên bản khai báo gần nhất nếu trùng tên
+            local_map = {}
+            for loc in scope.locals:
+                if loc.line <= line1 or loc.kind == "param":
+                    local_map[loc.name] = loc
+            for name, loc in local_map.items():
+                if name not in seen and _match(name):
+                    seen.add(name)
+                    items.append({
+                        "label": name,
+                        "kind": COMP_VARIABLE,
+                        "detail": loc.hover,
+                        "sortText": f"0_{name}",
+                    })
+
+        kind_map = {
+            "function": COMP_FUNCTION,
+            "struct": COMP_STRUCT,
+            "enum": COMP_ENUM,
+            "trait": COMP_INTERFACE,
+            "const": COMP_CONSTANT,
+            "global": COMP_VARIABLE,
+        }
+        for name, sym in self.top_defs.items():
+            if name not in seen and _match(name):
+                seen.add(name)
+                items.append({
+                    "label": name,
+                    "kind": kind_map.get(sym.kind, COMP_VARIABLE),
+                    "detail": sym.hover,
+                    "sortText": f"1_{name}",
+                })
+
+        for kw in _G_KEYWORDS:
+            if kw not in seen and _match(kw):
+                seen.add(kw)
+                items.append({
+                    "label": kw,
+                    "kind": COMP_KEYWORD,
+                    "detail": "keyword",
+                    "sortText": f"2_{kw}",
+                })
+
+        items.sort(key=lambda it: it["sortText"])
+        return items
 
     def resolve_at(self, text: str, line0: int, char0: int):
         """Phân giải ký hiệu tại vị trí LSP (0-based).
@@ -691,6 +1121,10 @@ class GLSPServer:
                 },
                 "hoverProvider": True,
                 "definitionProvider": True,
+                "completionProvider": {
+                    "triggerCharacters": [".", ":"],
+                },
+                "documentSymbolProvider": True,
             },
             "serverInfo": {
                 "name": "glsp",
@@ -825,6 +1259,27 @@ class GLSPServer:
         sym = res[1]
         self.send_response(req_id, sym.to_lsp_location())
 
+    def handle_completion(self, req_id, params):
+        td = params.get("textDocument") or {}
+        uri = td.get("uri", "")
+        pos = params.get("position") or {}
+        doc = self.documents.get(uri)
+        idx = self.cached_index.get(uri)
+        if doc is None or idx is None:
+            self.send_response(req_id, {"isIncomplete": False, "items": []})
+            return
+        items = idx.complete_at(doc["text"], pos.get("line", 0), pos.get("character", 0))
+        self.send_response(req_id, {"isIncomplete": False, "items": items})
+
+    def handle_document_symbol(self, req_id, params):
+        td = params.get("textDocument") or {}
+        uri = td.get("uri", "")
+        idx = self.cached_index.get(uri)
+        if idx is None:
+            self.send_response(req_id, [])
+            return
+        self.send_response(req_id, idx.doc_symbols)
+
     def handle_message(self, msg: dict):
         method = msg.get("method")
         req_id = msg.get("id")
@@ -852,6 +1307,10 @@ class GLSPServer:
             self.handle_hover(req_id, params)
         elif method == "textDocument/definition":
             self.handle_definition(req_id, params)
+        elif method == "textDocument/completion":
+            self.handle_completion(req_id, params)
+        elif method == "textDocument/documentSymbol":
+            self.handle_document_symbol(req_id, params)
         elif req_id is not None:
             self.send_response(req_id, error={
                 "code": -32601,
