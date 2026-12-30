@@ -54,7 +54,8 @@ _CMP_BUILTINS = {
 
 
 class CIRBackend(IRBackend):
-    name = "c-ir"
+    name = "c"
+    aliases = ("c-ir",)
     output_ext = ".c"
     needs_cc = True
 
@@ -78,6 +79,8 @@ class CIRBackend(IRBackend):
 
     def emit(self, mod: I.Module) -> str:
         self.mod = mod
+        self._empty_structs = {st.name for st in mod.structs if not st.fields}
+        self._fn_params = {self.fn_name(fn): [p.type for p in fn.params] for fn in mod.funcs}
         self.out = []
         # Hàm do NGƯỜI DÙNG định nghĩa (có thân, không phải main/extern) là
         # những hàm duy nhất được đổi tên; mọi callee khác là ký hiệu runtime
@@ -97,7 +100,7 @@ class CIRBackend(IRBackend):
 
         # 1b) hàm tra TÊN biến thể cho mỗi enum (để in '{}' ra 'Red', không phải 0)
         for en in mod.enums:
-            self.w(f"static const char* _g_enum_{self.cn(en.name)}_name"
+            self.w(f"static inline const char* _g_enum_{self.cn(en.name)}_name"
                    f"({self.cn(en.name)} v) {{")
             self.indent += 1
             self.w("switch ((long long)v) {")
@@ -146,7 +149,7 @@ class CIRBackend(IRBackend):
         #     Sinh theo đúng thứ tự khai báo trong module: struct lồng đã được
         #     irgen đặt trước struct chứa nó.
         for st in mod.structs:
-            self.w(f"static bool _g_eq_{self.cn(st.name)}"
+            self.w(f"static inline bool _g_eq_{self.cn(st.name)}"
                    f"({self.cn(st.name)} _a, {self.cn(st.name)} _b) {{")
             self.indent += 1
             if not st.fields:
@@ -285,7 +288,7 @@ class CIRBackend(IRBackend):
         return f"{self.c_type(cur)} (*{name}){suffix}"
 
     def signature(self, f: I.Func) -> str:
-        ps = ", ".join(self.c_decl(p.type, self.cn(p.name))
+        ps = ", ".join(self.decl_of(p.type, self.cn(p.name))
                        for p in f.params) or "void"
         q = "extern " if f.is_extern else ""
         return f"{q}{self.c_type(f.ret)} {self.fn_name(f)}({ps})"
@@ -314,7 +317,7 @@ class CIRBackend(IRBackend):
             frag, arg = spec, "s.ptr[i]"
         cap = self._PRINT_ARRAY_MAX
         self.slice_print_decls += [
-            f"static const char* {fn}({sn} s) {{",
+            f"static inline const char* {fn}({sn} s) {{",
             "    static char bufs[4][512]; static unsigned bi = 0;",
             "    char* b = bufs[bi++ & 3]; size_t off = 0;",
             '    off += (size_t)snprintf(b + off, sizeof(bufs[0]) - off, "[");',
@@ -380,8 +383,7 @@ class CIRBackend(IRBackend):
         if cls._runtime_syms is None:
             import os
             import re as _re
-            from .codegen import _RUNTIME_DEFINED
-            syms = set(_RUNTIME_DEFINED)
+            syms = {"memcpy", "memmove", "memset", "memcmp", "strlen"}
             hdr = os.path.join(os.path.dirname(os.path.dirname(
                 os.path.abspath(__file__))), "runtime", "g_runtime.h")
             try:
@@ -522,12 +524,19 @@ class CIRBackend(IRBackend):
                     # alloca -> một BIẾN thật + con trỏ trỏ tới nó.
                     inner = ins.type.elem if ins.type is not None else T.I32
                     slot = ins.dst.name + "__s"
-                    decls.append(self.c_decl(inner, slot) + " = {0};")
+                    is_empty_st = (inner is not None and inner.kind == "struct"
+                                   and inner.name in getattr(self, "_empty_structs", ()))
+                    init_s = "" if is_empty_st else " = {0}"
+                    decls.append(self.decl_of(inner, slot) + init_s + ";")
                     if inner.kind == "array":
                         # '*[N]T' trong C là 'T (*)[N]', KHÔNG phải 'T**'.
-                        # c_type() làm mảng phân rã nên phải dựng tay, nếu không
-                        # 'int v[4]' bị khai báo là 'int** v' -> segfault.
                         ptr_c = self._array_ptr_decl(inner, ins.dst.name)
+                        decls.append(f"{ptr_c} = &{slot};")
+                    elif (inner.kind == "ptr" and inner.elem is not None
+                          and inner.elem.kind == "array"
+                          and isinstance(inner.elem.n, int)):
+                        # Con trỏ tới biến kiểu '*[N]T' -> 'T (**p)[N] = &slot;'
+                        ptr_c = self._array_ptr_decl(inner.elem, "*" + ins.dst.name)
                         decls.append(f"{ptr_c} = &{slot};")
                     else:
                         decls.append(f"{self.c_type(ins.type)} "
@@ -540,10 +549,14 @@ class CIRBackend(IRBackend):
         if decls:
             self.w("")
 
+        used_labels = {lbl for b in f.blocks
+                       if b.term is not None for lbl in b.term.labels}
+
         for i, b in enumerate(f.blocks):
-            self.indent -= 1
-            self.w(f"{b.label}:;")
-            self.indent += 1
+            if b.label in used_labels:
+                self.indent -= 1
+                self.w(f"{b.label}:;")
+                self.indent += 1
             for ins in b.instrs:
                 if ins.op == "alloca":
                     continue                  # đã xử lý ở phần khai báo
@@ -567,7 +580,7 @@ class CIRBackend(IRBackend):
                    f"else goto {t.labels[1]};")
         elif t.op == "switch":
             cases = t.extra.get("cases", [])
-            self.w(f"switch ({self.val(t.args[0])}) {{")
+            self.w(f"switch ((long long)({self.val(t.args[0])})) {{")
             self.indent += 1
             for c, lbl in zip(cases, t.labels):
                 self.w(f"case {c}: goto {lbl};")
@@ -644,11 +657,20 @@ class CIRBackend(IRBackend):
                 if (bt is not None and bt.kind == "ptr" and bt.elem is not None
                         and bt.elem.kind == "array"):
                     self.w(f"{d} = &((*({a[0]}))[{a[1]}]);")
+                elif bt is not None and bt.kind == "str":
+                    self.w(f"{d} = (char*)&(({a[0]})[{a[1]}]);")
                 else:
                     self.w(f"{d} = &(({a[0]})[{a[1]}]);")
         elif op == "fieldaddr":
             fld = self.cn(ins.extra.get("field") or ins.args[1].const)
-            self.w(f"{d} = &((*({a[0]})).{fld});")
+            dt = ins.type
+            if (dt is not None and dt.kind == "ptr" and dt.elem is not None
+                    and dt.elem.kind == "array" and isinstance(dt.elem.n, int)):
+                self.w(f"{d} = &((*({a[0]})).{fld});")
+            elif dt is not None:
+                self.w(f"{d} = ({self.c_type(dt)})&((*({a[0]})).{fld});")
+            else:
+                self.w(f"{d} = &((*({a[0]})).{fld});")
         elif op == "ptradd":
             self.w(f"{d} = ({a[0]}) + ({a[1]});")
         elif op == "cast":
@@ -667,16 +689,31 @@ class CIRBackend(IRBackend):
                 # thăng cấp của hàm biến-đối-số: f32 -> double, số hẹp -> int.
                 # Thiếu bước này, '%g' đọc 4 byte float như 8 byte double.
                 stream = ins.extra.get("stream", "stdout")
+                fmt_str = ins.args[0].const if isinstance(ins.args[0].const, str) else None
                 parts = [a[0]]
-                for v, cv in zip(ins.args[1:], a[1:]):
-                    parts.append(self._va_promote(v, cv))
+                specs = self._parse_printf_specs(fmt_str) if fmt_str is not None else []
+                for idx, (v, cv) in enumerate(zip(ins.args[1:], a[1:])):
+                    sp = specs[idx] if idx < len(specs) else None
+                    parts.append(self._fmt_arg_cast(v, cv, sp))
                 self.w(f"fprintf({stream}, {', '.join(parts)});")
                 return
             if callee == "g_print_raw":
                 stream = ins.extra.get("stream", "stdout")
                 self.w(f"fputs({a[0]}, {stream});")
                 return
-            call = f"{callee}({', '.join(a)})"
+            ptypes = getattr(self, "_fn_params", {}).get(callee, ())
+            call_args = []
+            for idx, (v, cv) in enumerate(zip(ins.args, a)):
+                vt = v.type
+                pt = ptypes[idx] if idx < len(ptypes) else None
+                if (vt is not None and vt.kind == "ptr" and vt.elem is not None
+                        and vt.elem.kind == "array" and isinstance(vt.elem.n, int)
+                        and pt is not None and not (pt.kind == "ptr" and pt.elem is not None
+                                                    and pt.elem.kind == "array")):
+                    call_args.append(f"(*({cv}))")
+                else:
+                    call_args.append(cv)
+            call = f"{callee}({', '.join(call_args)})"
             self.w(f"{d} = {call};" if d else f"{call};")
         elif op == "callptr":
             call = f"({a[0]})({', '.join(a[1:])})"
@@ -707,6 +744,38 @@ class CIRBackend(IRBackend):
             self.w(f"g_panic({msg});")
         else:
             raise BackendError(f"lệnh IR chưa hỗ trợ trong backend c-ir: '{op}'")
+
+    @staticmethod
+    def _parse_printf_specs(fmt: str):
+        import re as _re
+        specs = []
+        for m in _re.finditer(r"%(%|[-+ #0]*(?:\*|\d+)?(?:\.(?:\*|\d+))?(hh|h|ll|l|z)?([diuoxXfFeEgGaAcsp]))", fmt):
+            if m.group(1) == "%":
+                continue
+            specs.append((m.group(2) or "", m.group(3)))
+        return specs
+
+    @classmethod
+    def _fmt_arg_cast(cls, v: I.Value, c: str, sp) -> str:
+        if sp is not None:
+            mod, conv = sp
+            if conv in ("d", "i"):
+                if mod == "ll": return f"(long long)({c})"
+                if mod == "l":  return f"(long)({c})"
+                if mod == "z":  return f"(ptrdiff_t)({c})"
+                return f"(int)({c})"
+            if conv in ("u", "o", "x", "X"):
+                if mod == "ll": return f"(unsigned long long)({c})"
+                if mod == "l":  return f"(unsigned long)({c})"
+                if mod == "z":  return f"(size_t)({c})"
+                return f"(unsigned int)({c})"
+            if conv in ("f", "F", "e", "E", "g", "G", "a", "A"):
+                return f"(double)({c})"
+            if conv == "c":
+                return f"(int)({c})"
+            if conv == "p":
+                return f"(const void*)({c})"
+        return cls._va_promote(v, c)
 
     @staticmethod
     def _va_promote(v: I.Value, c: str) -> str:
@@ -797,7 +866,9 @@ class CIRBackend(IRBackend):
         elif kind == "slice_bounds":
             self.w(f"(void)g_sidx({a[1]}, {a[0]}, {where});")
         elif kind == "divzero":
+            self.out.append("#ifndef G_NO_CHECKS")
             self.w(f"if (({a[0]}) == 0) g_div_zero_fail({where});")
+            self.out.append("#endif")
         elif kind == "null":
             self.w(f"(void)({a[0]});")
         else:
@@ -854,7 +925,7 @@ class CIRBackend(IRBackend):
                        f"(size_t)({a[1]}) * {esz});")
             return
         if name == "g_free":
-            self.w(f"free({a[0]});")
+            self.w(f"free((void*)({a[0]}));")
             return
         if name in ("memcpy", "memmove", "memset", "memcmp"):
             call = f"{name}({', '.join(a)})"
@@ -871,9 +942,14 @@ class CIRBackend(IRBackend):
             self.w(f"{d} = ({a[0]}).len;")
             return
         if name == "format":
-            # Đo độ dài bằng snprintf(NULL,0,...) rồi cấp phát vừa khít — giống
-            # backend cũ. Đối số đã được vật hoá trong IR nên chỉ đánh giá 1 lần.
-            args = ", ".join(a)
+            # Đo độ dài bằng snprintf(NULL,0,...) rồi cấp phát vừa khít.
+            fmt_str = ins.args[0].const if isinstance(ins.args[0].const, str) else None
+            specs = self._parse_printf_specs(fmt_str) if fmt_str is not None else []
+            parts = [a[0]]
+            for idx, (v, cv) in enumerate(zip(ins.args[1:], a[1:])):
+                sp = specs[idx] if idx < len(specs) else None
+                parts.append(self._fmt_arg_cast(v, cv, sp))
+            args = ", ".join(parts)
             n = self.tmp("_gfn")
             self.w(f"int {n} = snprintf(NULL, 0, {args});")
             self.w(f"{d} = (const char*)malloc((size_t){n} + 1);")
