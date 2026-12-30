@@ -39,11 +39,13 @@ class Token:
 
 
 class LexError(Exception):
-    def __init__(self, msg, line, col):
+    def __init__(self, msg, line, col, code=None, end_col=0):
         super().__init__(msg)
         self.msg = msg
         self.line = line
         self.col = col
+        self.code = code
+        self.end_col = end_col
 
 
 class Lexer:

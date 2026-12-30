@@ -107,10 +107,13 @@ không đụng vào toàn bộ checker.
 Chưa có `Slice<T>` thật (mới chỉ có lát cắt **chuỗi**). `[]T` mang theo độ dài
 là tiền đề cho hầu hết các thứ còn lại.
 
-### MEDIUM — Diagnostics chưa có cấu trúc
+### MEDIUM — Diagnostics có cấu trúc *(đã triển khai từ v0.30.0)*
 
-`GError` mang `(file, line, col, msg, phase)` dạng chuỗi. Không có mã lỗi, span
-phụ, hay fix-it → không đủ cho LSP.
+`compiler/diag.py` cung cấp mô hình chẩn đoán có cấu trúc (`Span`, `Label`,
+`FixIt`, `Diagnostic`) với mã lỗi/cảnh báo chuẩn hóa (`E0001–E0599`,
+`W0100–W0299`), span phụ đa vị trí (như vị trí `free`/`ret` trong `memcheck`),
+gợi ý sửa nhanh (`FixIt` / LSP `quickfix`), API `driver.collect_diagnostics()`,
+và cờ CLI `--diag-format=text|json|lsp` (chuẩn LSP 3.17) làm nền cho LSP server.
 
 ### LOW — Chưa có incremental compilation / package manager
 
@@ -237,7 +240,7 @@ Các mục sau **chưa được triển khai**, mới chỉ có chỗ đứng tr
   `double-free`, alias cục bộ, `defer`, `realloc` và rò rỉ heap nội-hàm kèm
   tóm tắt liên-hàm nhẹ; các trường hợp xuyên struct/mảng phức tạp vẫn chưa
   kiểm tra đầy đủ);
-- incremental compilation, IR cache, package manager, LSP;
+- incremental compilation, IR cache, package manager; LSP mới có bản tối giản `tools/glsp.py` (`publishDiagnostics` + `quickfix`, chưa có hover/completion/go-to-definition);
 - backend WASM (LLVM đã có; WASM là thêm một target cho cùng đường ống).
 
 Roadmap chi tiết cho từng mục: xem §2 (xếp hạng) và §3 (thứ tự).

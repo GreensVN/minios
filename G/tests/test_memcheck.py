@@ -29,7 +29,7 @@ def analyze(src: str):
                     enum_values=ck.enums, target=ck.target).generate()
         ck.warnings.clear()
         memcheck.check_module(mod, ck)
-        return [w[0] for w in ck.warnings]
+        return [w.message if hasattr(w, 'message') else w[0] for w in ck.warnings]
     finally:
         if os.path.exists(path):
             os.unlink(path)
