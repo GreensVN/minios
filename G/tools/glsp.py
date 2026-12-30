@@ -17,6 +17,8 @@ TÍNH NĂNG HỖ TRỢ
 - `textDocument/documentSymbol` (cây outline phân cấp hàm, struct/field, impl/method, enum/variant, trait, const/global)
 - `textDocument/references` (tìm mọi vị trí tham chiếu biến cục bộ, hàm, struct/field, method, enum/variant, kể cả xuyên `import`)
 - `textDocument/prepareRename` & `textDocument/rename` (đổi tên ký hiệu an toàn trả về `WorkspaceEdit`, tự kiểm tra định danh & từ khóa)
+- `textDocument/signatureHelp` (gợi ý chữ ký & tham số hiện tại khi gõ `(` hoặc `,`, hỗ trợ hàm, method và builtin)
+- `textDocument/formatting` (định dạng mã nguồn G chuẩn hóa thụt lề, khoảng trắng toán tử, bảo toàn comment và bất biến)
 
 CÁCH DÙNG
 =========
@@ -40,7 +42,14 @@ if _G_ROOT not in sys.path:
 
 from compiler import ast_nodes as A  # noqa: E402
 from compiler import driver  # noqa: E402
-from compiler.lexer import KEYWORDS as _LEX_KEYWORDS, LexError, Lexer  # noqa: E402
+from compiler.lexer import (
+    KEYWORDS as _LEX_KEYWORDS,
+    MULTI_OPS as _MULTI_OPS,
+    SINGLE_OPS as _SINGLE_OPS,
+    THREE_OPS as _THREE_OPS,
+    LexError,
+    Lexer,
+)  # noqa: E402
 from compiler.diag import Diagnostic, FixIt, Label, Span, _file_uri  # noqa: E402
 from compiler.target import get as get_target  # noqa: E402
 
@@ -323,6 +332,27 @@ class FunctionScope:
         self.field_hits = []  # list[(line, field_name, owner_struct, gtype_str)]
 
 
+
+class SignatureRecord:
+    """Thông tin chữ ký hàm/method phục vụ `textDocument/signatureHelp`."""
+    __slots__ = ("label", "params")
+
+    def __init__(self, label: str, params: list):
+        self.label = label
+        self.params = params
+
+
+_BUILTIN_SIGS = {
+    "print": SignatureRecord("fn print(fmt: str, ...args) -> void", ["fmt: str", "...args"]),
+    "println": SignatureRecord("fn println(fmt: str, ...args) -> void", ["fmt: str", "...args"]),
+    "alloc": SignatureRecord("fn alloc(size: int) -> *u8", ["size: int"]),
+    "realloc": SignatureRecord("fn realloc(ptr: *u8, size: int) -> *u8", ["ptr: *u8", "size: int"]),
+    "free": SignatureRecord("fn free(ptr: *u8) -> void", ["ptr: *u8"]),
+    "sizeof": SignatureRecord("fn sizeof(T) -> int", ["T"]),
+    "alignof": SignatureRecord("fn alignof(T) -> int", ["T"]),
+}
+
+
 class DocumentIndex:
     """Chỉ mục ký hiệu và kiểu GType thu được từ AST đã qua `Checker`."""
 
@@ -337,6 +367,8 @@ class DocumentIndex:
         self.enum_map = {}       # enum_name -> list[SymbolInfo]
         self.scopes = []         # list[FunctionScope] cho tệp hiện tại
         self.doc_symbols = []    # list[dict] LSP DocumentSymbol cho tệp hiện tại
+        self.fn_sigs = {}        # name -> SignatureRecord
+        self.method_sigs = {}    # (struct_name, method_name) -> SignatureRecord
 
     @classmethod
     def build(cls, prog: A.Program, tmp_ap: str, real_path: str) -> "DocumentIndex":
@@ -380,6 +412,11 @@ class DocumentIndex:
                 idx.top_defs[it.name] = SymbolInfo(
                     it.name, "function", sig, fpath, it.line, it.col, gtype=ret_t
                 )
+                fn_params = [
+                    f"{'mut ' if p.mutable else ''}{p.name}: {_fmt_type_node(p.type)}"
+                    for p in it.params
+                ]
+                idx.fn_sigs[it.name] = SignatureRecord(sig, fn_params)
                 if in_cur:
                     end_ln = _max_line(it.body, it.line) + 1 if it.body is not None else it.line
                     sel = _sel_range(it.line, it.col, it.name)
@@ -535,6 +572,11 @@ class DocumentIndex:
                     )
                     idx.methods[(it.struct, m.name)] = msym
                     m_list.append(msym)
+                    call_params = [
+                        f"{'mut ' if p.mutable else ''}{p.name}: {_fmt_type_node(p.type)}"
+                        for p in m.params if p.name != "self"
+                    ]
+                    idx.method_sigs[(it.struct, m.name)] = SignatureRecord(sig, call_params)
                     if in_cur:
                         mend_ln = _max_line(m.body, m.line) + 1 if m.body is not None else m.line
                         msel = _sel_range(m.line, m.col, m.name)
@@ -1199,6 +1241,192 @@ class DocumentIndex:
         return locs
 
 
+    def signature_help_at(self, text: str, line0: int, char0: int):
+        """Phân tích lời gọi hàm/method bao quanh vị trí LSP (0-based) để trả về `SignatureHelp`."""
+        raw_lines = text.splitlines(keepends=True)
+        if not raw_lines:
+            return None
+        if line0 < 0 or line0 >= len(raw_lines):
+            # Trường hợp con trỏ ở dòng rỗng ngay sau newline cuối
+            if line0 == len(raw_lines) and text.endswith("\n"):
+                cursor_off = len(text)
+            else:
+                return None
+        else:
+            line_start = sum(len(raw_lines[i]) for i in range(line0))
+            line_body = raw_lines[line0].rstrip("\r\n")
+            cursor_off = line_start + min(max(char0, 0), len(line_body))
+
+        # Quét tiến từ đầu tệp tới cursor_off, bỏ qua chuỗi/ký tự/comment
+        stack = []  # list[[delim, open_off, comma_count]]
+        i = 0
+        n = cursor_off
+        in_str = False
+        in_char = False
+        in_line_comment = False
+        block_depth = 0
+
+        while i < n:
+            ch = text[i]
+            nxt = text[i + 1] if i + 1 < n else ""
+            if in_line_comment:
+                if ch == "\n":
+                    in_line_comment = False
+                i += 1
+                continue
+            if block_depth > 0:
+                if ch == "/" and nxt == "*":
+                    block_depth += 1
+                    i += 2
+                elif ch == "*" and nxt == "/":
+                    block_depth -= 1
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if in_str:
+                if ch == "\\":
+                    i += 2
+                elif ch == '"':
+                    in_str = False
+                    i += 1
+                else:
+                    i += 1
+                continue
+            if in_char:
+                if ch == "\\":
+                    i += 2
+                elif ch == "'":
+                    in_char = False
+                    i += 1
+                else:
+                    i += 1
+                continue
+
+            if ch == "/" and nxt == "/":
+                in_line_comment = True
+                i += 2
+                continue
+            if ch == "/" and nxt == "*":
+                block_depth = 1
+                i += 2
+                continue
+            if ch == '"':
+                in_str = True
+                i += 1
+                continue
+            if ch == "'":
+                in_char = True
+                i += 1
+                continue
+
+            if ch in ("(", "[", "{"):
+                stack.append([ch, i, 0])
+            elif ch == ",":
+                if stack:
+                    stack[-1][2] += 1
+            elif ch in (")", "]", "}"):
+                want = {")": "(", "]": "[", "}": "{"}[ch]
+                for k in range(len(stack) - 1, -1, -1):
+                    if stack[k][0] == want:
+                        del stack[k:]
+                        break
+            i += 1
+
+        # Tìm khung `(` gần nhất đang mở
+        call_frame = None
+        for frame in reversed(stack):
+            if frame[0] == "(":
+                call_frame = frame
+                break
+        if call_frame is None:
+            return None
+
+        open_off = call_frame[1]
+        arg_idx = call_frame[2]
+
+        # Trích tên hàm/method ngay trước `(` (hỗ trợ cả generic `<...>`)
+        before = text[:open_off].rstrip()
+        if before.endswith(">"):
+            depth = 1
+            k = len(before) - 2
+            while k >= 0 and depth > 0:
+                c = before[k]
+                if c == ">":
+                    depth += 1
+                elif c == "<":
+                    depth -= 1
+                elif c in (";", "{", "}", "\n"):
+                    depth = -1
+                    break
+                k -= 1
+            if depth == 0:
+                before = before[:k + 1].rstrip()
+
+        end_id = len(before)
+        start_id = end_id
+        while start_id > 0 and _is_ident_char(before[start_id - 1]):
+            start_id -= 1
+        callee = before[start_id:end_id]
+        if not callee:
+            return None
+        if callee in _LEX_KEYWORDS and callee not in _BUILTIN_SIGS:
+            return None
+
+        # Không bật signatureHelp ở dòng khai báo `fn foo(...)`
+        prefix_part = before[:start_id].rstrip()
+        if prefix_part:
+            pk = len(prefix_part)
+            while pk > 0 and _is_ident_char(prefix_part[pk - 1]):
+                pk -= 1
+            prev_word = prefix_part[pk:]
+            if prev_word == "fn":
+                return None
+
+        line1 = line0 + 1
+        scope = self._enclosing_scope(line1)
+        if scope is None and self.scopes:
+            above = [sc for sc in self.scopes if sc.start_line <= line1]
+            if above:
+                scope = max(above, key=lambda sc: sc.start_line)
+
+        sig_rec = None
+        if prefix_part.endswith(".") and not prefix_part.endswith(".."):
+            # Lời gọi method: `receiver.method(`
+            dot_line = prefix_part[:-1].rsplit("\n", 1)[-1]
+            segments = _extract_receiver_chain(dot_line)
+            owner = self._resolve_chain_type(segments, scope, line1)
+            if owner and (owner, callee) in self.method_sigs:
+                sig_rec = self.method_sigs[(owner, callee)]
+        elif prefix_part.endswith("::"):
+            # Lời gọi gắn kiểu: `Type::method(`
+            tpart = prefix_part[:-2].rstrip()
+            tk = len(tpart)
+            while tk > 0 and _is_ident_char(tpart[tk - 1]):
+                tk -= 1
+            owner = tpart[tk:]
+            if owner and (owner, callee) in self.method_sigs:
+                sig_rec = self.method_sigs[(owner, callee)]
+        else:
+            sig_rec = self.fn_sigs.get(callee) or _BUILTIN_SIGS.get(callee)
+
+        if sig_rec is None:
+            return None
+
+        active_param = min(arg_idx, len(sig_rec.params) - 1) if sig_rec.params else 0
+        return {
+            "signatures": [
+                {
+                    "label": sig_rec.label,
+                    "parameters": [{"label": p} for p in sig_rec.params],
+                }
+            ],
+            "activeSignature": 0,
+            "activeParameter": active_param,
+        }
+
+
+
 # ---------- JSON-RPC 2.0 framing ----------
 
 def read_message(in_stream):
@@ -1236,6 +1464,334 @@ def write_message(out_stream, payload: dict):
     out_stream.write(header)
     out_stream.write(body)
     out_stream.flush()
+
+
+
+# ---------- G Source Formatter (`textDocument/formatting`) ----------
+
+_FMT_BINARY_OPS = {
+    "=", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>",
+    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=",
+    "+", "-", "*", "/", "%", "<", ">", "&", "|", "^", "->", "=>",
+}
+_FMT_UNARY_PREV_OPS = _FMT_BINARY_OPS | {
+    "(", "[", "{", ",", ";", ":", "..", "..=", "!", "~",
+}
+_FMT_UNARY_PREV_KWS = {
+    "return", "let", "mut", "const", "if", "else", "while",
+    "for", "in", "match", "as", "try",
+}
+_FMT_SPACE_BEFORE_PAREN_KWS = {
+    "if", "while", "for", "match", "return", "in", "as", "else",
+}
+_FMT_GENERIC_PREV_KWS = {"fn", "struct", "enum", "trait", "impl", "as"}
+_FMT_GENERIC_PREV_OPS = {":", "->", "*", ",", "<"}
+
+
+def _tokenize_fmt_line(line: str, block_depth: int):
+    """Tách 1 dòng nguồn G thành chuỗi `(kind, text)` bảo toàn nguyên vẹn chuỗi/ký tự/comment.
+    Trả về `(tokens, new_block_depth)`."""
+    tokens = []
+    i = 0
+    n = len(line)
+    if block_depth > 0:
+        # Đang nằm trong block comment đa dòng
+        start = 0
+        while i < n and block_depth > 0:
+            if line[i:i + 2] == "/*":
+                block_depth += 1
+                i += 2
+            elif line[i:i + 2] == "*/":
+                block_depth -= 1
+                i += 2
+            else:
+                i += 1
+        tokens.append(("comment_cont", line[start:i]))
+
+    while i < n:
+        ch = line[i]
+        if ch in " \t\r":
+            i += 1
+            continue
+        # Line comment
+        if ch == "/" and i + 1 < n and line[i + 1] == "/":
+            tokens.append(("comment", line[i:].rstrip()))
+            break
+        # Block comment (hỗ trợ lồng nhau)
+        if ch == "/" and i + 1 < n and line[i + 1] == "*":
+            start = i
+            block_depth = 1
+            i += 2
+            while i < n and block_depth > 0:
+                if line[i:i + 2] == "/*":
+                    block_depth += 1
+                    i += 2
+                elif line[i:i + 2] == "*/":
+                    block_depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            tokens.append(("comment", line[start:i]))
+            continue
+        # String literal
+        if ch == '"':
+            start = i
+            i += 1
+            while i < n:
+                if line[i] == "\\":
+                    i += 2
+                elif line[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            tokens.append(("str", line[start:i]))
+            continue
+        # Char literal
+        if ch == "'":
+            start = i
+            i += 1
+            while i < n:
+                if line[i] == "\\":
+                    i += 2
+                elif line[i] == "'":
+                    i += 1
+                    break
+                else:
+                    i += 1
+            tokens.append(("char", line[start:i]))
+            continue
+        # Identifier / Keyword
+        if ch.isalpha() or ch == "_":
+            start = i
+            i += 1
+            while i < n and (line[i].isalnum() or line[i] == "_"):
+                i += 1
+            word = line[start:i]
+            tokens.append(("kw" if word in _LEX_KEYWORDS else "id", word))
+            continue
+        # Number literal (hỗ trợ hex/bin/oct/float/exponent)
+        if ch.isdigit():
+            start = i
+            i += 1
+            while i < n and (line[i].isalnum() or line[i] == "_"):
+                i += 1
+            if i < n and line[i] == "." and (i + 1 < n and line[i + 1].isdigit()):
+                i += 1
+                while i < n and (line[i].isalnum() or line[i] == "_"):
+                    i += 1
+            if i < n and line[i - 1] in ("e", "E") and line[i] in ("+", "-"):
+                i += 1
+                while i < n and (line[i].isdigit() or line[i] == "_"):
+                    i += 1
+            tokens.append(("num", line[start:i]))
+            continue
+        # Operators (3 -> 2 -> 1 ký tự)
+        if i + 3 <= n and line[i:i + 3] in _THREE_OPS:
+            tokens.append(("op", line[i:i + 3]))
+            i += 3
+            continue
+        if i + 2 <= n and line[i:i + 2] in _MULTI_OPS:
+            tokens.append(("op", line[i:i + 2]))
+            i += 2
+            continue
+        if ch in _SINGLE_OPS:
+            tokens.append(("op", ch))
+            i += 1
+            continue
+        # Ký tự lạ (giữ nguyên)
+        tokens.append(("raw", ch))
+        i += 1
+
+    return tokens, block_depth
+
+
+def _is_generic_open(tokens: list, idx: int) -> bool:
+    """Kiểm tra token `<` tại `idx` là mở danh sách generic `<T>` chứ không phải phép so sánh."""
+    if idx == 0:
+        return False
+    prev_k, prev_v = tokens[idx - 1]
+    if prev_k != "id":
+        return False
+    # Kiểm tra phía sau trên cùng dòng có `>` cân bằng trước toán tử so sánh/ngắt câu không
+    depth = 1
+    found_close = False
+    for j in range(idx + 1, len(tokens)):
+        tk, tv = tokens[j]
+        if tk == "op" and tv == "<":
+            depth += 1
+        elif tk == "op" and tv == ">":
+            depth -= 1
+            if depth == 0:
+                found_close = True
+                break
+        elif tk == "op" and tv in (";", "{", "}", "&&", "||", "=", "==", "!=", "<=", ">="):
+            return False
+    if not found_close:
+        return False
+    if prev_v == "slice":
+        return True
+    if idx >= 2:
+        pp_k, pp_v = tokens[idx - 2]
+        if pp_k == "kw" and pp_v in _FMT_GENERIC_PREV_KWS:
+            return True
+        if pp_k == "op" and pp_v in _FMT_GENERIC_PREV_OPS:
+            return True
+    if prev_v[0].isupper():
+        return True
+    return False
+
+
+def _format_tokens_inline(tokens: list) -> str:
+    """Ghép danh sách token của 1 dòng theo chuẩn khoảng trắng của ngôn ngữ G."""
+    out = []
+    angle_depth = 0
+    for idx, (kind, val) in enumerate(tokens):
+        if idx == 0:
+            out.append(val)
+            if kind == "op" and val == "<" and _is_generic_open(tokens, idx):
+                angle_depth += 1
+            continue
+
+        prev_k, prev_v = tokens[idx - 1]
+        prev2 = tokens[idx - 2] if idx >= 2 else (None, None)
+
+        # Kiểm tra unary cho prev và cur
+        def _is_unary_at(pos: int) -> bool:
+            tk, tv = tokens[pos]
+            if tk != "op" or tv not in ("-", "!", "~", "*", "&"):
+                return False
+            if pos == 0:
+                return True
+            pk, pv = tokens[pos - 1]
+            if pk == "op" and pv in _FMT_UNARY_PREV_OPS:
+                return True
+            if pk == "kw" and pv in _FMT_UNARY_PREV_KWS:
+                return True
+            return False
+
+        # Đóng generic `>`?
+        is_generic_close = (kind == "op" and val == ">" and angle_depth > 0)
+        is_generic_open = (kind == "op" and val == "<" and _is_generic_open(tokens, idx))
+
+        need_space = True
+
+        # Comment nối tiếp
+        if kind == "comment":
+            need_space = True
+        elif prev_k in ("comment", "comment_cont"):
+            need_space = True
+        # Toán tử dính liền 2 phía: `.`, `::`, `..`, `..=`
+        elif (kind == "op" and val in (".", "::", "..", "..=")) or (
+            prev_k == "op" and prev_v in (".", "::", "..", "..=")
+        ):
+            need_space = False
+        # Generic `<` / `>`
+        elif is_generic_open or is_generic_close:
+            need_space = False
+        elif prev_k == "op" and prev_v == "<" and angle_depth > 0:
+            need_space = False
+        # Dấu tiền tố dính liền phía sau: `@`, `(`, `[`
+        elif prev_k == "op" and prev_v in ("@", "(", "["):
+            need_space = False
+        # Toán tử 1 ngôi ở prev: `-x`, `!a`, `*u8`, `&x`, `~m`
+        elif _is_unary_at(idx - 1):
+            need_space = False
+        # Dấu hậu tố dính liền phía trước: `)`, `]`, `,`, `;`, `:`, `?`
+        elif kind == "op" and val in (")", "]", ",", ";", ":", "?"):
+            need_space = False
+        # `(`: chỉ có dấu cách trước sau từ khóa điều khiển / toán tử nhị phân
+        elif kind == "op" and val == "(":
+            if prev_k == "kw" and prev_v in _FMT_SPACE_BEFORE_PAREN_KWS:
+                need_space = True
+            elif prev_k == "op" and prev_v in (_FMT_BINARY_OPS | {",", ":", ";", "{"}):
+                need_space = True
+            else:
+                need_space = False
+        # `[`: không có dấu cách sau định danh / `]` / `)` (truy cập chỉ số)
+        elif kind == "op" and val == "[":
+            if prev_k in ("id", "num", "str", "char") or (prev_k == "op" and prev_v in (")", "]")):
+                need_space = False
+            else:
+                need_space = True
+        # `{` / `}` nội dòng
+        elif kind == "op" and val == "}":
+            need_space = not (prev_k == "op" and prev_v == "{")
+        elif kind == "op" and val == "{":
+            need_space = not (prev_k == "op" and prev_v in ("(", "[", "{"))
+        # Trường hợp `prev` là `>` đóng generic ngay trước `(` hoặc `{` hoặc `,` đã xử lý ở trên;
+        # còn trước `id` (vd `slice<u8> x`) thì vẫn cần dấu cách (mặc định True).
+
+        if need_space:
+            out.append(" ")
+        out.append(val)
+
+        if is_generic_open:
+            angle_depth += 1
+        elif is_generic_close:
+            angle_depth -= 1
+
+    return "".join(out)
+
+
+def format_g_source(text: str, tab_size: int = 4, insert_spaces: bool = True) -> str:
+    """Định dạng mã nguồn G chuẩn hóa thụt lề, khoảng trắng, bảo toàn comment và bất biến."""
+    if not text or not text.strip():
+        return ""
+    unit = (" " * max(1, int(tab_size))) if insert_spaces else "\t"
+    raw_lines = text.splitlines()
+    out_lines = []
+    indent = 0
+    block_depth = 0
+    prev_blank = True  # bỏ các dòng trắng ở đầu tệp
+
+    for raw in raw_lines:
+        was_in_block = block_depth > 0
+        if not raw.strip() and not was_in_block:
+            if not prev_blank:
+                out_lines.append("")
+                prev_blank = True
+            continue
+
+        tokens, new_block_depth = _tokenize_fmt_line(raw, block_depth)
+
+        # Dòng thuần phần tiếp theo của block comment đa dòng: giữ nguyên cấu trúc căn lề
+        if was_in_block and (len(tokens) == 1 and tokens[0][0] == "comment_cont"):
+            out_lines.append(raw.rstrip())
+            block_depth = new_block_depth
+            prev_blank = False
+            continue
+
+        # Đếm dấu đóng ở đầu dòng (`}`, `)`, `]`) để giảm thụt lề TRƯỚC khi xuất dòng
+        leading_closes = 0
+        for tk, tv in tokens:
+            if tk == "op" and tv in ("}", ")", "]"):
+                leading_closes += 1
+            else:
+                break
+
+        line_indent = max(0, indent - leading_closes)
+        formatted_body = _format_tokens_inline(tokens)
+        out_lines.append((unit * line_indent) + formatted_body)
+        prev_blank = False
+
+        # Cập nhật mức thụt lề cho dòng kế tiếp từ các dấu mở/đóng còn lại
+        net = 0
+        for pos, (tk, tv) in enumerate(tokens):
+            if pos < leading_closes:
+                continue
+            if tk == "op" and tv in ("{", "(", "["):
+                net += 1
+            elif tk == "op" and tv in ("}", ")", "]"):
+                net -= 1
+        indent = max(0, line_indent + net)
+        block_depth = new_block_depth
+
+    while out_lines and out_lines[-1] == "":
+        out_lines.pop()
+    if not out_lines:
+        return ""
+    return "\n".join(out_lines) + "\n"
 
 
 # ---------- LSP Server ----------
@@ -1379,6 +1935,11 @@ class GLSPServer:
                 "documentSymbolProvider": True,
                 "referencesProvider": True,
                 "renameProvider": {"prepareProvider": True},
+                "signatureHelpProvider": {
+                    "triggerCharacters": ["(", ","],
+                    "retriggerCharacters": [","],
+                },
+                "documentFormattingProvider": True,
             },
             "serverInfo": {
                 "name": "glsp",
@@ -1609,6 +2170,49 @@ class GLSPServer:
             })
         self.send_response(req_id, {"changes": changes})
 
+    def handle_signature_help(self, req_id, params):
+        td = params.get("textDocument") or {}
+        uri = td.get("uri", "")
+        pos = params.get("position") or {}
+        doc = self.documents.get(uri)
+        idx = self.cached_index.get(uri)
+        if doc is None or idx is None:
+            self.send_response(req_id, None)
+            return
+        res = idx.signature_help_at(doc["text"], pos.get("line", 0), pos.get("character", 0))
+        self.send_response(req_id, res)
+
+    def handle_formatting(self, req_id, params):
+        td = params.get("textDocument") or {}
+        uri = td.get("uri", "")
+        opts = params.get("options") or {}
+        doc = self.documents.get(uri)
+        if doc is None:
+            self.send_response(req_id, [])
+            return
+        text = doc["text"]
+        tab_size = opts.get("tabSize", 4)
+        insert_spaces = bool(opts.get("insertSpaces", True))
+        formatted = format_g_source(text, tab_size=tab_size, insert_spaces=insert_spaces)
+        if formatted == text:
+            self.send_response(req_id, [])
+            return
+        raw_lines = text.splitlines(keepends=True)
+        if not raw_lines:
+            end_line, end_char = 0, 0
+        elif text.endswith("\n"):
+            end_line, end_char = len(raw_lines), 0
+        else:
+            end_line = len(raw_lines) - 1
+            end_char = len(raw_lines[-1].rstrip("\r\n"))
+        self.send_response(req_id, [{
+            "range": {
+                "start": {"line": 0, "character": 0},
+                "end": {"line": end_line, "character": end_char},
+            },
+            "newText": formatted,
+        }])
+
     def handle_message(self, msg: dict):
         method = msg.get("method")
         req_id = msg.get("id")
@@ -1646,6 +2250,10 @@ class GLSPServer:
             self.handle_prepare_rename(req_id, params)
         elif method == "textDocument/rename":
             self.handle_rename(req_id, params)
+        elif method == "textDocument/signatureHelp":
+            self.handle_signature_help(req_id, params)
+        elif method == "textDocument/formatting":
+            self.handle_formatting(req_id, params)
         elif req_id is not None:
             self.send_response(req_id, error={
                 "code": -32601,
