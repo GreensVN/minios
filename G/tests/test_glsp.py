@@ -62,6 +62,8 @@ class TestGLSP(unittest.TestCase):
         self.assertIn(".", caps["completionProvider"]["triggerCharacters"])
         self.assertIn(":", caps["completionProvider"]["triggerCharacters"])
         self.assertTrue(caps["documentSymbolProvider"])
+        self.assertTrue(caps["referencesProvider"])
+        self.assertTrue(caps["renameProvider"]["prepareProvider"])
         self.assertIsNone(out[1]["result"])
 
     def test_exit_without_shutdown_returns_1(self):
@@ -528,6 +530,185 @@ class TestGLSP(unittest.TestCase):
 
             self.assertIn("main", by_name)
             self.assertEqual(by_name["main"]["kind"], glsp.SYM_FUNCTION)
+
+
+    def test_references_and_rename_same_file(self):
+        src = (
+            "struct Point { x: int, y: int }\n"            # line 0
+            "impl Point {\n"                               # line 1
+            "    fn sum(self) -> int {\n"                  # line 2
+            "        return self.x + self.y\n"             # line 3
+            "    }\n"                                      # line 4
+            "}\n"                                          # line 5
+            "enum Color { Red, Green }\n"                  # line 6
+            "fn add(a: int, b: int) -> int {\n"            # line 7
+            "    return a + b\n"                           # line 8
+            "}\n"                                          # line 9
+            "fn main() -> int {\n"                         # line 10
+            "    let x = 10\n"                             # line 11
+            "    let pt = Point { x: x, y: 2 }\n"          # line 12
+            "    let s = add(pt.x, x) + pt.sum()\n"        # line 13
+            "    let c = Color::Red\n"                     # line 14
+            "    if c == Color::Red { return s }\n"        # line 15
+            "    return 0\n"                               # line 16
+            "}\n"                                          # line 17
+        )
+        with tempfile.TemporaryDirectory() as td:
+            fpath = os.path.join(td, "ref.g")
+            uri = glsp.path_to_uri(fpath)
+
+            def _refs(rid, line, char, inc=True):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": rid,
+                    "method": "textDocument/references",
+                    "params": {
+                        "textDocument": {"uri": uri},
+                        "position": {"line": line, "character": char},
+                        "context": {"includeDeclaration": inc},
+                    },
+                }
+
+            rc, out = self._run_session([
+                {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+                    "textDocument": {"uri": uri, "version": 1, "text": src}
+                }},
+                # 1. References của biến cục bộ `x` (dòng 11, giá trị `x` ở dòng 12, đối số `x` dòng 13)
+                # KHÔNG được dính field `x:` ở struct literal hay `pt.x`!
+                _refs(1, 11, 8, True),
+                _refs(2, 11, 8, False),
+                # 2. References của field `Point.x` (từ `pt.x` dòng 13):
+                # khai báo dòng 0, `self.x` dòng 3, struct lit `x:` dòng 12, `pt.x` dòng 13
+                _refs(3, 13, 20, True),
+                # 3. References của method `Point.sum` (từ `pt.sum` dòng 13): dòng 2 & dòng 13
+                _refs(4, 13, 31, True),
+                # 4. References của enum variant `Color::Red`: dòng 6, 14, 15
+                _refs(5, 14, 20, True),
+                # 5. prepareRename trên `add` (dòng 13) và trên khoảng trắng (dòng 13, col 0)
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "textDocument/prepareRename",
+                    "params": {
+                        "textDocument": {"uri": uri},
+                        "position": {"line": 13, "character": 13},
+                    },
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "textDocument/prepareRename",
+                    "params": {
+                        "textDocument": {"uri": uri},
+                        "position": {"line": 13, "character": 0},
+                    },
+                },
+                # 6. rename biến cục bộ `x` -> `val`
+                {
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "textDocument/rename",
+                    "params": {
+                        "textDocument": {"uri": uri},
+                        "position": {"line": 11, "character": 8},
+                        "newName": "val",
+                    },
+                },
+                # 7. rename sang từ khóa `fn` -> lỗi -32602
+                {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "textDocument/rename",
+                    "params": {
+                        "textDocument": {"uri": uri},
+                        "position": {"line": 11, "character": 8},
+                        "newName": "fn",
+                    },
+                },
+                {"jsonrpc": "2.0", "id": 99, "method": "shutdown"},
+                {"jsonrpc": "2.0", "method": "exit"},
+            ])
+            self.assertEqual(rc, 0)
+            by_id = {m["id"]: m for m in out if "id" in m}
+
+            # Local `x`: 3 vị trí (dòng 11 col 8, dòng 12 col 25, dòng 13 col 23)
+            r1 = [(l["range"]["start"]["line"], l["range"]["start"]["character"])
+                  for l in by_id[1]["result"]]
+            self.assertEqual(r1, [(11, 8), (12, 24), (13, 22)])
+
+            # Không gồm khai báo: chỉ còn dòng 12 & 13
+            r2 = [(l["range"]["start"]["line"], l["range"]["start"]["character"])
+                  for l in by_id[2]["result"]]
+            self.assertEqual(r2, [(12, 24), (13, 22)])
+
+            # Field `Point.x`: dòng 0, 3, 12 (key `x:` ở col 22), 13 (`pt.x` ở col 20)
+            r3_lines = sorted(l["range"]["start"]["line"] for l in by_id[3]["result"])
+            self.assertEqual(r3_lines, [0, 3, 12, 13])
+
+            # Method `Point.sum`: dòng 2 & 13
+            r4_lines = sorted(l["range"]["start"]["line"] for l in by_id[4]["result"])
+            self.assertEqual(r4_lines, [2, 13])
+
+            # Enum variant `Color::Red`: dòng 6, 14, 15
+            r5_lines = sorted(l["range"]["start"]["line"] for l in by_id[5]["result"])
+            self.assertEqual(r5_lines, [6, 14, 15])
+
+            # prepareRename
+            self.assertEqual(by_id[6]["result"]["placeholder"], "add")
+            self.assertIsNone(by_id[7]["result"])
+
+            # rename `x` -> `val`
+            edits = by_id[8]["result"]["changes"][uri]
+            self.assertEqual(len(edits), 3)
+            self.assertTrue(all(e["newText"] == "val" for e in edits))
+            self.assertEqual(
+                [(e["range"]["start"]["line"], e["range"]["start"]["character"]) for e in edits],
+                [(11, 8), (12, 24), (13, 22)],
+            )
+
+            # rename sang từ khóa bị từ chối
+            self.assertEqual(by_id[9]["error"]["code"], -32602)
+
+    def test_rename_cross_file_import(self):
+        with tempfile.TemporaryDirectory() as td:
+            helper_path = os.path.join(td, "helper.g")
+            main_path = os.path.join(td, "main.g")
+            with open(helper_path, "w", encoding="utf-8") as f:
+                f.write("fn double_it(n: int) -> int {\n    return n * 2\n}\n")
+            main_src = (
+                'import "helper"\n'
+                "fn main() -> int {\n"
+                "    return double_it(21)\n"
+                "}\n"
+            )
+            main_uri = glsp.path_to_uri(main_path)
+            helper_uri = glsp.path_to_uri(helper_path)
+
+            rc, out = self._run_session([
+                {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+                    "textDocument": {"uri": main_uri, "version": 1, "text": main_src}
+                }},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "textDocument/rename",
+                    "params": {
+                        "textDocument": {"uri": main_uri},
+                        "position": {"line": 2, "character": 14},
+                        "newName": "twice",
+                    },
+                },
+                {"jsonrpc": "2.0", "id": 2, "method": "shutdown"},
+                {"jsonrpc": "2.0", "method": "exit"},
+            ])
+            self.assertEqual(rc, 0)
+            changes = next(m["result"]["changes"] for m in out if m.get("id") == 1)
+            self.assertIn(helper_uri, changes)
+            self.assertIn(main_uri, changes)
+            self.assertEqual(changes[helper_uri][0]["newText"], "twice")
+            self.assertEqual(changes[helper_uri][0]["range"]["start"], {"line": 0, "character": 3})
+            self.assertEqual(changes[main_uri][0]["newText"], "twice")
+            self.assertEqual(changes[main_uri][0]["range"]["start"], {"line": 2, "character": 11})
 
     def test_subprocess_stdio_end_to_end(self):
         glsp_py = os.path.join(ROOT, "tools", "glsp.py")

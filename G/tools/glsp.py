@@ -15,6 +15,8 @@ TÍNH NĂNG HỖ TRỢ
 - `textDocument/definition` (nhảy tới khai báo hàm, struct, field, method, enum, hằng, biến cục bộ, kể cả xuyên file `import`)
 - `textDocument/completion` (gợi ý biến, tham số, hàm, struct/enum/const, từ khóa, field/method sau `.` và variant sau `::`)
 - `textDocument/documentSymbol` (cây outline phân cấp hàm, struct/field, impl/method, enum/variant, trait, const/global)
+- `textDocument/references` (tìm mọi vị trí tham chiếu biến cục bộ, hàm, struct/field, method, enum/variant, kể cả xuyên `import`)
+- `textDocument/prepareRename` & `textDocument/rename` (đổi tên ký hiệu an toàn trả về `WorkspaceEdit`, tự kiểm tra định danh & từ khóa)
 
 CÁCH DÙNG
 =========
@@ -38,6 +40,7 @@ if _G_ROOT not in sys.path:
 
 from compiler import ast_nodes as A  # noqa: E402
 from compiler import driver  # noqa: E402
+from compiler.lexer import KEYWORDS as _LEX_KEYWORDS, LexError, Lexer  # noqa: E402
 from compiler.diag import Diagnostic, FixIt, Label, Span, _file_uri  # noqa: E402
 from compiler.target import get as get_target  # noqa: E402
 
@@ -284,10 +287,11 @@ def _extract_receiver_chain(before_dot: str) -> list:
 # ---------- Symbol & Type Index (Hover, Definition, Completion, DocumentSymbol) ----------
 
 class SymbolInfo:
-    __slots__ = ("name", "kind", "hover", "file", "line", "col", "end_col", "gtype")
+    __slots__ = ("name", "kind", "hover", "file", "line", "col", "end_col", "gtype", "owner")
 
     def __init__(self, name: str, kind: str, hover: str,
-                 file: str, line: int, col: int, end_col: int = 0, gtype: str = ""):
+                 file: str, line: int, col: int, end_col: int = 0,
+                 gtype: str = "", owner: str = ""):
         self.name = name
         self.kind = kind
         self.hover = hover
@@ -296,6 +300,7 @@ class SymbolInfo:
         self.col = col
         self.end_col = end_col or (col + len(name) if col > 0 else 0)
         self.gtype = gtype
+        self.owner = owner
 
     def to_lsp_location(self) -> dict:
         sp = Span(self.file, self.line, self.col, self.line, self.end_col)
@@ -401,7 +406,7 @@ class DocumentIndex:
                     fcol = f.type.col if (f.type and f.type.col) else it.col
                     fsym = SymbolInfo(
                         f.name, "field", f"(field) {it.name}.{f.name}: {ft}",
-                        fpath, fline, fcol, gtype=ft
+                        fpath, fline, fcol, gtype=ft, owner=it.name
                     )
                     idx.fields[(it.name, f.name)] = fsym
                     f_list.append(fsym)
@@ -441,7 +446,7 @@ class DocumentIndex:
                     vname = v[0] if isinstance(v, tuple) else str(v)
                     vsym = SymbolInfo(
                         vname, "enum_variant", f"{it.name}::{vname}: {it.name}",
-                        fpath, it.line, it.col, gtype=it.name
+                        fpath, it.line, it.col, gtype=it.name, owner=it.name
                     )
                     idx.enum_variants[(it.name, vname)] = vsym
                     v_list.append(vsym)
@@ -526,7 +531,7 @@ class DocumentIndex:
                     sig = _fmt_fn_sig(m, recv=it.struct)
                     ret_t = _fmt_type_node(m.ret)
                     msym = SymbolInfo(
-                        m.name, "method", sig, fpath, m.line, m.col, gtype=ret_t
+                        m.name, "method", sig, fpath, m.line, m.col, gtype=ret_t, owner=it.struct
                     )
                     idx.methods[(it.struct, m.name)] = msym
                     m_list.append(msym)
@@ -947,6 +952,253 @@ class DocumentIndex:
         return None
 
 
+    @staticmethod
+    def _tokenize_safe(src_text: str) -> list:
+        try:
+            return [t for t in Lexer(src_text).tokenize() if t.kind != "eof"]
+        except LexError:
+            return []
+
+    @staticmethod
+    def _tok_loc(fpath: str, tok) -> dict:
+        line0 = max(0, tok.line - 1)
+        col0 = max(0, tok.col - 1)
+        return {
+            "uri": path_to_uri(fpath),
+            "range": {
+                "start": {"line": line0, "character": col0},
+                "end": {"line": line0, "character": col0 + len(tok.value)},
+            },
+        }
+
+    def find_references(self, text: str, line0: int, char0: int,
+                        include_declaration: bool = True,
+                        open_docs: dict = None) -> list:
+        """Tìm tất cả vị trí tham chiếu của ký hiệu tại `(line0, char0)`."""
+        res = self.resolve_at(text, line0, char0)
+        if res is None or res[1] is None:
+            return []
+        sym = res[1]
+        real_ap = os.path.abspath(self.real_path) if self.real_path else ""
+        sym_ap = os.path.abspath(sym.file) if sym.file else real_ap
+        open_docs = open_docs or {}
+
+        def _read_text(fpath: str) -> str:
+            fap = os.path.abspath(fpath) if fpath else ""
+            if fap == real_ap:
+                return text
+            furi = path_to_uri(fpath)
+            if furi in open_docs:
+                return open_docs[furi]["text"]
+            if fpath and os.path.isfile(fpath):
+                try:
+                    with open(fpath, encoding="utf-8") as f:
+                        return f.read()
+                except OSError:
+                    return ""
+            return ""
+
+        def _prev_sig(toks, idx):
+            k = idx - 1
+            while k >= 0 and toks[k].kind == "op" and toks[k].value == ";":
+                k -= 1
+            return toks[k] if k >= 0 else None
+
+        def _next_sig(toks, idx):
+            k = idx + 1
+            while k < len(toks) and toks[k].kind == "op" and toks[k].value == ";":
+                k += 1
+            return toks[k] if k < len(toks) else None
+
+        def _is_decl_tok(toks, idx, fpath: str) -> bool:
+            tok = toks[idx]
+            if (os.path.abspath(fpath) if fpath else "") != sym_ap:
+                return False
+            if tok.line != sym.line:
+                return False
+            prev = _prev_sig(toks, idx)
+            nxt = _next_sig(toks, idx)
+            pv = prev.value if prev else ""
+            nv = nxt.value if nxt else ""
+            if sym.kind in ("function", "method"):
+                return pv == "fn"
+            if sym.kind in ("struct", "enum", "trait"):
+                return pv == sym.kind
+            if sym.kind in ("const", "global", "var"):
+                return pv in ("const", "let", "mut", "for")
+            if sym.kind == "param":
+                return (pv in ("(", ",", "mut") and nv == ":") or tok.value == "self"
+            if sym.kind == "field":
+                return nv == ":"
+            if sym.kind == "enum_variant":
+                return pv in ("{", ",")
+            return False
+
+        locs = []
+        seen = set()
+
+        def _add(fpath: str, tok):
+            loc = self._tok_loc(fpath, tok)
+            key = (loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+            if key not in seen:
+                seen.add(key)
+                locs.append(loc)
+
+        # 1. Biến cục bộ / tham số (giới hạn trong FunctionScope hiện tại)
+        if sym.kind in ("var", "param"):
+            scope = self._enclosing_scope(line0 + 1)
+            if scope is None:
+                scope = self._enclosing_scope(sym.line)
+            if scope is None:
+                return []
+            toks = self._tokenize_safe(text)
+            for i, tok in enumerate(toks):
+                if tok.kind != "id" or tok.value != sym.name:
+                    continue
+                if not (scope.start_line <= tok.line <= scope.end_line):
+                    continue
+                prev = _prev_sig(toks, i)
+                nxt = _next_sig(toks, i)
+                pv = prev.value if prev else ""
+                nv = nxt.value if nxt else ""
+                if pv in (".", "::"):
+                    continue
+                # Bỏ qua nhãn field trong struct literal (`Point { x: ... }`)
+                if tok.line > scope.start_line and pv in ("{", ",") and nv == ":":
+                    continue
+                if not include_declaration and _is_decl_tok(toks, i, self.real_path):
+                    continue
+                _add(self.real_path, tok)
+            return locs
+
+        # 2. Field của struct
+        if sym.kind == "field":
+            owner = sym.owner
+            # Khai báo trong struct
+            if include_declaration and sym.file:
+                ftoks = self._tokenize_safe(_read_text(sym.file))
+                for i, tok in enumerate(ftoks):
+                    if tok.kind == "id" and tok.value == sym.name and _is_decl_tok(ftoks, i, sym.file):
+                        _add(sym.file, tok)
+            # Truy cập `.field` và khởi tạo `Owner { field: ... }` trong tệp hiện tại
+            toks = self._tokenize_safe(text)
+            dot_lines = set()
+            for sc in self.scopes:
+                for fline, fname, fowner, _ in sc.field_hits:
+                    if fname == sym.name and (not owner or fowner == owner):
+                        dot_lines.add(fline)
+            for i, tok in enumerate(toks):
+                if tok.kind != "id" or tok.value != sym.name:
+                    continue
+                prev = _prev_sig(toks, i)
+                if prev and prev.value == "." and tok.line in dot_lines:
+                    _add(self.real_path, tok)
+            # Khởi tạo struct literal `Owner { field: ... }`
+            if owner:
+                i = 0
+                n = len(toks)
+                while i < n:
+                    if toks[i].kind == "id" and toks[i].value == owner:
+                        nxt = _next_sig(toks, i)
+                        if nxt and nxt.value == "{":
+                            # Duyệt các field cấp 1 bên trong `{ ... }`
+                            j = i + 1
+                            while j < n and toks[j].value != "{":
+                                j += 1
+                            depth = 0
+                            while j < n:
+                                if toks[j].value == "{":
+                                    depth += 1
+                                elif toks[j].value == "}":
+                                    depth -= 1
+                                    if depth == 0:
+                                        break
+                                elif depth == 1 and toks[j].kind == "id" and toks[j].value == sym.name:
+                                    p = _prev_sig(toks, j)
+                                    nx = _next_sig(toks, j)
+                                    if p and p.value in ("{", ",") and nx and nx.value == ":":
+                                        _add(self.real_path, toks[j])
+                                j += 1
+                    i += 1
+            return locs
+
+        # 3. Method của struct
+        if sym.kind == "method":
+            owner = sym.owner
+            if include_declaration and sym.file:
+                ftoks = self._tokenize_safe(_read_text(sym.file))
+                for i, tok in enumerate(ftoks):
+                    if tok.kind == "id" and tok.value == sym.name and _is_decl_tok(ftoks, i, sym.file):
+                        _add(sym.file, tok)
+            toks = self._tokenize_safe(text)
+            dot_lines = set()
+            for sc in self.scopes:
+                for fline, fname, fowner, _ in sc.field_hits:
+                    if fname == sym.name and (not owner or fowner == owner):
+                        dot_lines.add(fline)
+            for i, tok in enumerate(toks):
+                if tok.kind == "id" and tok.value == sym.name:
+                    prev = _prev_sig(toks, i)
+                    if prev and prev.value == "." and tok.line in dot_lines:
+                        _add(self.real_path, tok)
+            return locs
+
+        # 4. Biến thể enum (`Enum::Variant`)
+        if sym.kind == "enum_variant":
+            owner = sym.owner
+            if include_declaration and sym.file:
+                ftoks = self._tokenize_safe(_read_text(sym.file))
+                for i, tok in enumerate(ftoks):
+                    if tok.kind == "id" and tok.value == sym.name and _is_decl_tok(ftoks, i, sym.file):
+                        _add(sym.file, tok)
+            toks = self._tokenize_safe(text)
+            for i, tok in enumerate(toks):
+                if tok.kind == "id" and tok.value == sym.name:
+                    p1 = _prev_sig(toks, i)
+                    if p1 and p1.value == "::":
+                        # Tìm định danh ngay trước `::`
+                        k = i - 1
+                        while k >= 0 and toks[k] is not p1:
+                            k -= 1
+                        p0 = _prev_sig(toks, k) if k >= 0 else None
+                        if not owner or (p0 and p0.value == owner):
+                            _add(self.real_path, tok)
+            return locs
+
+        # 5. Khai báo cấp cao: function, struct, enum, trait, const, global
+        scan_files = [self.real_path]
+        if sym.file and sym_ap != real_ap and os.path.isfile(sym.file):
+            scan_files.insert(0, sym.file)
+
+        for fpath in scan_files:
+            ftext = _read_text(fpath)
+            if not ftext:
+                continue
+            toks = self._tokenize_safe(ftext)
+            is_cur = (os.path.abspath(fpath) if fpath else "") == real_ap
+            for i, tok in enumerate(toks):
+                if tok.kind != "id" or tok.value != sym.name:
+                    continue
+                prev = _prev_sig(toks, i)
+                nxt = _next_sig(toks, i)
+                pv = prev.value if prev else ""
+                nv = nxt.value if nxt else ""
+                if pv in (".", "::"):
+                    continue
+                if is_cur:
+                    sc = self._enclosing_scope(tok.line)
+                    if sc is not None:
+                        # Bỏ qua nếu bị che khuất bởi biến cục bộ/tham số cùng tên
+                        if any(loc.name == sym.name for loc in sc.locals):
+                            continue
+                        if tok.line > sc.start_line and pv in ("{", ",") and nv == ":":
+                            continue
+                if not include_declaration and _is_decl_tok(toks, i, fpath):
+                    continue
+                _add(fpath, tok)
+        return locs
+
+
 # ---------- JSON-RPC 2.0 framing ----------
 
 def read_message(in_stream):
@@ -1125,6 +1377,8 @@ class GLSPServer:
                     "triggerCharacters": [".", ":"],
                 },
                 "documentSymbolProvider": True,
+                "referencesProvider": True,
+                "renameProvider": {"prepareProvider": True},
             },
             "serverInfo": {
                 "name": "glsp",
@@ -1280,6 +1534,81 @@ class GLSPServer:
             return
         self.send_response(req_id, idx.doc_symbols)
 
+    def handle_references(self, req_id, params):
+        td = params.get("textDocument") or {}
+        uri = td.get("uri", "")
+        pos = params.get("position") or {}
+        ctx = params.get("context") or {}
+        include_decl = bool(ctx.get("includeDeclaration", True))
+        doc = self.documents.get(uri)
+        idx = self.cached_index.get(uri)
+        if doc is None or idx is None:
+            self.send_response(req_id, [])
+            return
+        locs = idx.find_references(
+            doc["text"],
+            pos.get("line", 0),
+            pos.get("character", 0),
+            include_declaration=include_decl,
+            open_docs=self.documents,
+        )
+        self.send_response(req_id, locs)
+
+    def handle_prepare_rename(self, req_id, params):
+        td = params.get("textDocument") or {}
+        uri = td.get("uri", "")
+        pos = params.get("position") or {}
+        doc = self.documents.get(uri)
+        idx = self.cached_index.get(uri)
+        if doc is None or idx is None:
+            self.send_response(req_id, None)
+            return
+        res = idx.resolve_at(doc["text"], pos.get("line", 0), pos.get("character", 0))
+        if res is None or res[1] is None or res[1].name == "self":
+            self.send_response(req_id, None)
+            return
+        _, sym, word_range = res
+        self.send_response(req_id, {"range": word_range, "placeholder": sym.name})
+
+    def handle_rename(self, req_id, params):
+        td = params.get("textDocument") or {}
+        uri = td.get("uri", "")
+        pos = params.get("position") or {}
+        new_name = (params.get("newName") or "").strip()
+        if (not new_name or not new_name.isidentifier()
+                or new_name in _LEX_KEYWORDS or new_name == "self"):
+            self.send_response(req_id, error={
+                "code": -32602,
+                "message": f"Tên định danh không hợp lệ cho rename: '{new_name}'",
+            })
+            return
+        doc = self.documents.get(uri)
+        idx = self.cached_index.get(uri)
+        if doc is None or idx is None:
+            self.send_response(req_id, None)
+            return
+        res = idx.resolve_at(doc["text"], pos.get("line", 0), pos.get("character", 0))
+        if res is None or res[1] is None or res[1].name == "self":
+            self.send_response(req_id, None)
+            return
+        locs = idx.find_references(
+            doc["text"],
+            pos.get("line", 0),
+            pos.get("character", 0),
+            include_declaration=True,
+            open_docs=self.documents,
+        )
+        if not locs:
+            self.send_response(req_id, None)
+            return
+        changes = {}
+        for loc in locs:
+            changes.setdefault(loc["uri"], []).append({
+                "range": loc["range"],
+                "newText": new_name,
+            })
+        self.send_response(req_id, {"changes": changes})
+
     def handle_message(self, msg: dict):
         method = msg.get("method")
         req_id = msg.get("id")
@@ -1311,6 +1640,12 @@ class GLSPServer:
             self.handle_completion(req_id, params)
         elif method == "textDocument/documentSymbol":
             self.handle_document_symbol(req_id, params)
+        elif method == "textDocument/references":
+            self.handle_references(req_id, params)
+        elif method == "textDocument/prepareRename":
+            self.handle_prepare_rename(req_id, params)
+        elif method == "textDocument/rename":
+            self.handle_rename(req_id, params)
         elif req_id is not None:
             self.send_response(req_id, error={
                 "code": -32601,
