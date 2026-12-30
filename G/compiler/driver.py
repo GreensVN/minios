@@ -15,7 +15,7 @@ from .parser import Parser, ParseError
 from .checker import Checker, CheckError, CheckErrors
 from . import ast_nodes as A
 
-VERSION = "0.28.0"
+VERSION = "0.29.0"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -116,9 +116,24 @@ def has_main(prog):
                for it in prog.items)
 
 
-def check_program(main_path, freestanding=False, no_warnings=False,
-                  warnings_as_errors=False, target=None):
-    """Chạy toàn bộ frontend dùng chung: parse -> gộp module -> Checker -> memcheck -> cảnh báo."""
+def _emit_warnings(ck, sources, main_path, main_ap, main_src,
+                   no_warnings=False, warnings_as_errors=False):
+    """In cảnh báo từ Checker và G-IR memcheck; dừng biên dịch nếu bật -W."""
+    if ck.warnings and not no_warnings:
+        for msg, wline, wcol, wfile in ck.warnings:
+            wpath, wsrc = sources.get(wfile or main_ap, (main_path, main_src))
+            kind = "lỗi" if warnings_as_errors else "cảnh báo"
+            print(render_diag(wpath, wsrc, wline, wcol, msg, "kiểu/ngữ nghĩa",
+                              kind=kind), file=sys.stderr)
+        if warnings_as_errors:
+            n = len(ck.warnings)
+            print(f"gc: \033[1;31m{n} cảnh báo bị coi là lỗi\033[0m (-W)",
+                  file=sys.stderr)
+            sys.exit(1)
+
+
+def _run_checker(main_path, freestanding=False, target=None):
+    """Chạy parse -> gộp module -> Checker (chưa in cảnh báo)."""
     sources = {}
     main_ap = os.path.abspath(main_path)
     prog = build_program(main_path, sources)
@@ -138,37 +153,34 @@ def check_program(main_path, freestanding=False, no_warnings=False,
         raise first
     except CheckError as e:
         raise _to_gerror(e)
+    return prog, ck, sources, main_ap, main_src
 
-    from . import memcheck
-    memcheck.check_program(prog, ck)
 
-    # Cảnh báo (không chặn biên dịch trừ khi bật -W): in sau khi checker chạy xong sạch.
-    if ck.warnings and not no_warnings:
-        for msg, wline, wcol, wfile in ck.warnings:
-            wpath, wsrc = sources.get(wfile or main_ap, (main_path, main_src))
-            kind = "lỗi" if warnings_as_errors else "cảnh báo"
-            print(render_diag(wpath, wsrc, wline, wcol, msg, "kiểu/ngữ nghĩa",
-                              kind=kind), file=sys.stderr)
-        if warnings_as_errors:
-            n = len(ck.warnings)
-            print(f"gc: \033[1;31m{n} cảnh báo bị coi là lỗi\033[0m (-W)",
-                  file=sys.stderr)
-            sys.exit(1)
-    return prog, ck, main_src
+def check_program(main_path, freestanding=False, no_warnings=False,
+                  warnings_as_errors=False, target=None):
+    """Chạy toàn bộ kiểm tra: Checker -> hạ G-IR -> memcheck CFG -> cảnh báo."""
+    mod, prog = build_ir(
+        main_path, freestanding=freestanding, target=target, optimize=False,
+        no_warnings=no_warnings, warnings_as_errors=warnings_as_errors)
+    return prog, mod
 
 
 def build_ir(main_path, freestanding=False, target=None, optimize=False,
              no_warnings=False, warnings_as_errors=False):
-    """Chạy frontend hợp nhất rồi HẠ sang G-IR. Trả về (ir.Module, prog)."""
+    """Chạy frontend -> hạ G-IR -> phân tích an toàn bộ nhớ CFG -> cảnh báo."""
     from .irgen import IRGen, IRGenError
-    prog, ck, main_src = check_program(
-        main_path, freestanding=freestanding, no_warnings=no_warnings,
-        warnings_as_errors=warnings_as_errors, target=target)
+    from . import memcheck
+    prog, ck, sources, main_ap, main_src = _run_checker(
+        main_path, freestanding=freestanding, target=target)
     try:
         mod = IRGen(prog, module_name=os.path.basename(main_path),
                     enum_values=ck.enums, target=ck.target).generate()
     except IRGenError as e:
         raise GError(main_path, main_src, 0, 0, str(e), "hạ mã IR")
+    memcheck.check_module(mod, ck)
+    _emit_warnings(ck, sources, main_path, main_ap, main_src,
+                   no_warnings=no_warnings,
+                   warnings_as_errors=warnings_as_errors)
     if optimize:
         from . import iropt
         iropt.optimize(mod)
