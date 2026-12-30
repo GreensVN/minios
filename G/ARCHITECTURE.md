@@ -240,7 +240,7 @@ Các mục sau **chưa được triển khai**, mới chỉ có chỗ đứng tr
   `double-free`, alias cục bộ, `defer`, `realloc` và rò rỉ heap nội-hàm kèm
   tóm tắt liên-hàm nhẹ; các trường hợp xuyên struct/mảng phức tạp vẫn chưa
   kiểm tra đầy đủ);
-- incremental compilation, IR cache, package manager; LSP có `tools/glsp.py` (`publishDiagnostics`, `quickfix`, `hover`, `definition`, `completion`, `documentSymbol`, `references`, `rename`, `signatureHelp`, `formatting`, kèm VS Code extension tại `editors/vscode/`);
+- incremental compilation, IR cache, package manager; LSP có `tools/glsp.py` (`publishDiagnostics`, `quickfix`, `hover`, `definition`, `completion`, `documentSymbol`, `references`, `rename`, `signatureHelp`, `formatting`, `semanticTokens`, kèm CLI `tools/gfmt.py` và VS Code extension tại `editors/vscode/`);
 - backend WASM (LLVM đã có; WASM là thêm một target cho cùng đường ống).
 
 Roadmap chi tiết cho từng mục: xem §2 (xếp hạng) và §3 (thứ tự).

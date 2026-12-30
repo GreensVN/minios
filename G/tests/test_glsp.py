@@ -67,6 +67,9 @@ class TestGLSP(unittest.TestCase):
         self.assertIn("(", caps["signatureHelpProvider"]["triggerCharacters"])
         self.assertIn(",", caps["signatureHelpProvider"]["triggerCharacters"])
         self.assertTrue(caps["documentFormattingProvider"])
+        self.assertTrue(caps["semanticTokensProvider"]["full"])
+        self.assertIn("struct", caps["semanticTokensProvider"]["legend"]["tokenTypes"])
+        self.assertIn("mutable", caps["semanticTokensProvider"]["legend"]["tokenModifiers"])
         self.assertIsNone(out[1]["result"])
 
     def test_exit_without_shutdown_returns_1(self):
@@ -880,6 +883,82 @@ class TestGLSP(unittest.TestCase):
             self.assertIn("\n\t\treturn a + p.y", by_id[2][0]["newText"])
             # 3. Đã chuẩn -> trả [] (idempotent)
             self.assertEqual(by_id[3], [])
+
+    def test_semantic_tokens_full(self):
+        with tempfile.TemporaryDirectory() as td:
+            fpath = os.path.join(td, "sem.g")
+            uri = glsp.path_to_uri(fpath)
+            src = (
+                "struct Point { x: int, y: int }\n"            # line 0
+                "impl Point {\n"                               # line 1
+                "    fn scale(self, factor: int) -> int {\n"   # line 2
+                "        return self.x * factor\n"             # line 3
+                "    }\n"                                      # line 4
+                "}\n"                                          # line 5
+                "enum Color { Red, Green }\n"                  # line 6
+                "const LIMIT: int = 10\n"                      # line 7
+                "fn main() -> int {\n"                         # line 8
+                "    let mut acc = LIMIT\n"                    # line 9
+                "    let pt = Point { x: 2, y: 3 }\n"          # line 10
+                "    let c = Color::Red\n"                     # line 11
+                "    if c == Color::Red {\n"                   # line 12
+                "        acc = acc + pt.scale(pt.x)\n"         # line 13
+                "    }\n"                                      # line 14
+                '    println("v={}", acc)\n'                   # line 15
+                "    return acc\n"                             # line 16
+                "}\n"                                          # line 17
+            )
+            rc, out = self._run_session([
+                {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+                    "textDocument": {"uri": uri, "version": 1, "text": src}
+                }},
+                {"jsonrpc": "2.0", "id": 1, "method": "textDocument/semanticTokens/full", "params": {
+                    "textDocument": {"uri": uri},
+                }},
+                {"jsonrpc": "2.0", "id": 99, "method": "shutdown"},
+                {"jsonrpc": "2.0", "method": "exit"},
+            ])
+            self.assertEqual(rc, 0)
+            data = next(m["result"]["data"] for m in out if m.get("id") == 1)
+            self.assertGreater(len(data), 0)
+            self.assertEqual(len(data) % 5, 0)
+
+            # Giải mã mảng delta 5 phần tử về (line, text) -> (tokenType, set(modifiers))
+            lines = src.splitlines()
+            decoded = {}
+            cur_line, cur_col = 0, 0
+            for k in range(0, len(data), 5):
+                dl, dc, length, tidx, mbits = data[k:k + 5]
+                cur_line += dl
+                cur_col = (cur_col + dc) if dl == 0 else dc
+                tok_txt = lines[cur_line][cur_col:cur_col + length]
+                ttype = glsp.SEMANTIC_TOKEN_TYPES[tidx]
+                mods = {
+                    m for i_m, m in enumerate(glsp.SEMANTIC_TOKEN_MODIFIERS)
+                    if mbits & (1 << i_m)
+                }
+                decoded[(cur_line, tok_txt)] = (ttype, mods)
+
+            # Kiểm tra phân loại chính xác từng nhóm ngữ nghĩa
+            self.assertEqual(decoded[(0, "Point")], ("struct", {"declaration"}))
+            self.assertEqual(decoded[(0, "x")], ("property", {"declaration"}))
+            self.assertEqual(decoded[(0, "int")], ("type", {"defaultLibrary"}))
+            self.assertEqual(decoded[(2, "scale")], ("method", {"declaration"}))
+            self.assertEqual(decoded[(2, "factor")], ("parameter", {"declaration"}))
+            self.assertEqual(decoded[(3, "factor")], ("parameter", set()))
+            self.assertEqual(decoded[(6, "Color")], ("enum", {"declaration"}))
+            self.assertEqual(decoded[(6, "Red")], ("enumMember", {"declaration", "readonly"}))
+            self.assertEqual(decoded[(7, "LIMIT")], ("variable", {"declaration", "readonly"}))
+            self.assertEqual(decoded[(8, "main")], ("function", {"declaration"}))
+            self.assertEqual(decoded[(9, "acc")], ("variable", {"declaration", "mutable"}))
+            self.assertEqual(decoded[(9, "LIMIT")], ("variable", {"readonly"}))
+            self.assertEqual(decoded[(10, "pt")], ("variable", {"declaration"}))
+            self.assertEqual(decoded[(10, "Point")], ("struct", set()))
+            self.assertEqual(decoded[(11, "Red")], ("enumMember", {"readonly"}))
+            self.assertEqual(decoded[(13, "acc")], ("variable", {"mutable"}))
+            self.assertEqual(decoded[(13, "scale")], ("method", set()))
+            self.assertEqual(decoded[(13, "x")], ("property", set()))
+            self.assertEqual(decoded[(15, "println")], ("function", {"defaultLibrary"}))
 
     def test_subprocess_stdio_end_to_end(self):
         glsp_py = os.path.join(ROOT, "tools", "glsp.py")

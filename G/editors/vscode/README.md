@@ -25,7 +25,8 @@ Extension VS Code chính thức cho ngôn ngữ hệ thống **G** (`.g`), cung 
 | Tìm mọi tham chiếu | `textDocument/references` | `Shift+F12` | Liệt kê tất cả vị trí sử dụng biến cục bộ, hàm, struct/field, method, enum/variant (kể cả xuyên `import`). |
 | Đổi tên ký hiệu | `textDocument/prepareRename`, `textDocument/rename` | `F2` | Đổi tên an toàn trên một hoặc nhiều tệp (`WorkspaceEdit`), tự chặn từ khóa, `self` và định danh không hợp lệ. |
 | Gợi ý tham số khi gọi | `textDocument/signatureHelp` | Tự động khi gõ `(` hoặc `,` (`Ctrl+Shift+Space`) | Hiển thị chữ ký hàm/method/builtin và làm nổi bật tham số hiện tại (hỗ trợ lời gọi lồng nhau, tự bỏ qua receiver `self` trên method). |
-| Định dạng mã nguồn | `textDocument/formatting` | `Shift+Alt+F` | Chuẩn hóa thụt lề (`tabSize`/`insertSpaces`), khoảng trắng toán tử 1/2 ngôi, generic `<T>`, bảo toàn chuỗi và comment `//` / `/* ... */`. |
+| Định dạng mã nguồn | `textDocument/formatting` | `Shift+Alt+F` | Chuẩn hóa thụt lề (`tabSize`/`insertSpaces`), khoảng trắng toán tử 1/2 ngôi, generic `<T>`, bảo toàn chuỗi và comment `//` / `/* ... */` (dùng chung với CLI `tools/gfmt.py`). |
+| Tô màu ngữ nghĩa | `textDocument/semanticTokens/full` | Tự động | Tô màu dựa trên `Checker` (phân biệt `struct`, `enum`, `enumMember`, `property`, `method`, `parameter`, biến `mut`/`const`, kiểu nguyên thủy và builtin). |
 
 ## Chạy thử (Development Mode)
 ```bash
