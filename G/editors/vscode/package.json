@@ -1,0 +1,87 @@
+{
+  "name": "g-lang",
+  "displayName": "G Language (glsp)",
+  "description": "Syntax highlighting và Language Server (glsp) cho ngôn ngữ hệ thống G.",
+  "version": "0.30.0",
+  "publisher": "greensvn",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:g"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "g",
+        "aliases": [
+          "G",
+          "g"
+        ],
+        "extensions": [
+          ".g"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "g",
+        "scopeName": "source.g",
+        "path": "./syntaxes/g.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "glsp.restartServer",
+        "title": "G: Restart Language Server (glsp)"
+      }
+    ],
+    "configuration": {
+      "title": "G Language (glsp)",
+      "properties": {
+        "glsp.pythonPath": {
+          "type": "string",
+          "default": "python3",
+          "description": "Đường dẫn tới trình thông dịch Python dùng để chạy tools/glsp.py."
+        },
+        "glsp.serverPath": {
+          "type": "string",
+          "default": "",
+          "description": "Đường dẫn tùy chọn tới tools/glsp.py (hỗ trợ ${workspaceFolder}). Để trống để tự tìm trong workspace hoặc thư mục G/."
+        },
+        "glsp.freestanding": {
+          "type": "boolean",
+          "default": false,
+          "description": "Chạy glsp ở chế độ --freestanding (dành cho kernel/OS)."
+        },
+        "glsp.target": {
+          "type": "string",
+          "default": "",
+          "description": "Target triple tùy chọn truyền vào --target (vd: x86_64-linux, x86_64-elf, i686-elf, wasm32)."
+        },
+        "glsp.noWarnings": {
+          "type": "boolean",
+          "default": false,
+          "description": "Tắt toàn bộ cảnh báo (--no-warnings)."
+        },
+        "glsp.warningsAsErrors": {
+          "type": "boolean",
+          "default": false,
+          "description": "Coi mọi cảnh báo là lỗi (-W)."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "lint": "node --check extension.js"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}

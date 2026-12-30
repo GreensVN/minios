@@ -1,0 +1,146 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "G",
+  "scopeName": "source.g",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#chars" },
+    { "include": "#attributes" },
+    { "include": "#declarations" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#constants" },
+    { "include": "#numbers" },
+    { "include": "#functions" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.g",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.g",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.g",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.g",
+          "match": "\\\\([nrt0\\\\\"']|x[0-9a-fA-F]{2}|u\\{[0-9a-fA-F]+\\})"
+        }
+      ]
+    },
+    "chars": {
+      "name": "string.quoted.single.g",
+      "match": "'(\\\\([nrt0\\\\\"']|x[0-9a-fA-F]{2})|[^'\\\\])'"
+    },
+    "attributes": {
+      "name": "entity.other.attribute-name.g",
+      "match": "@[A-Za-z_][A-Za-z0-9_]*"
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.function.g" },
+            "2": { "name": "entity.name.function.g" }
+          }
+        },
+        {
+          "match": "\\b(struct|enum|trait|impl)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.type.g" },
+            "2": { "name": "entity.name.type.g" }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.g",
+          "match": "\\b(if|else|while|for|in|step|loop|match|return|break|continue|defer|try|as)\\b"
+        },
+        {
+          "name": "keyword.other.g",
+          "match": "\\b(fn|let|mut|const|struct|enum|impl|trait|import|extern|comptime|asm)\\b"
+        },
+        {
+          "name": "variable.language.self.g",
+          "match": "\\bself\\b"
+        },
+        {
+          "name": "support.function.builtin.g",
+          "match": "\\b(alloc|free|realloc|sizeof|alignof|print|println|panic)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.primitive.g",
+          "match": "\\b(int|uint|i8|i16|i32|i64|u8|u16|u32|u64|usize|isize|f32|f64|float|bool|char|str|void|slice|any)\\b"
+        },
+        {
+          "match": "\\b([A-Z][A-Za-z0-9_]*)(?=::)",
+          "captures": {
+            "1": { "name": "entity.name.type.enum.g" }
+          }
+        },
+        {
+          "name": "entity.name.type.g",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "constants": {
+      "name": "constant.language.g",
+      "match": "\\b(true|false|null)\\b"
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.g",
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b"
+        },
+        {
+          "name": "constant.numeric.binary.g",
+          "match": "\\b0[bB][01_]+\\b"
+        },
+        {
+          "name": "constant.numeric.octal.g",
+          "match": "\\b0[oO][0-7_]+\\b"
+        },
+        {
+          "name": "constant.numeric.float.g",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*([eE][+-]?[0-9_]+)?\\b"
+        },
+        {
+          "name": "constant.numeric.integer.g",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "functions": {
+      "match": "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+      "captures": {
+        "1": { "name": "entity.name.function.call.g" }
+      }
+    },
+    "operators": {
+      "name": "keyword.operator.g",
+      "match": "(\\.\\.=|<<=|>>=|->|=>|==|!=|<=|>=|&&|\\|\\||<<|>>|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|\\.\\.|::|[+\\-*/%=<>!&|^~?])"
+    }
+  }
+}
