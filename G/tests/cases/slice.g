@@ -36,7 +36,7 @@ fn main() -> int {
     println("{} {} {} {}", b[0], b[1], b[2], b[3])
 
     // slice trên trường mảng của struct
-    let mut s = Buf{data: [1, 2, 3, 4]}
+    let mut s = Buf { data: [1, 2, 3, 4] }
     fill(s.data, 5)
     println("{}", total(s.data))
 

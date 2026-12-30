@@ -3,9 +3,9 @@
 fn main() -> int {
     let mut a: [4]int = [10, 20, 30, 40]
     let mut s = 0
-    for i in 0..4 { s += a[i] }          // chỉ số động hợp lệ
+    for i in 0..4 { s += a[i] } // chỉ số động hợp lệ
     let k = 3
-    a[k] /= 4                            // '/=' với mẫu không hằng
+    a[k] /= 4 // '/=' với mẫu không hằng
     println("{} {}", s, a[3])
     let d = 7
     println("{} {}", 100 / d, 100 % d)

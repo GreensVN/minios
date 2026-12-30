@@ -9,10 +9,10 @@ impl<T, E> Result<T, E> {
 }
 
 fn ok_i(v: int) -> Result<int, str> {
-    return Result<int, str>{ok: true, val: v, err: ""}
+    return Result<int, str> { ok: true, val: v, err: "" }
 }
 fn err_i(m: str) -> Result<int, str> {
-    return Result<int, str>{ok: false, val: 0, err: m}
+    return Result<int, str> { ok: false, val: 0, err: m }
 }
 
 fn chia(a: int, b: int) -> Result<int, str> {
@@ -30,9 +30,9 @@ fn tinh(a: int, b: int, c: int) -> Result<int, str> {
 // Result với kiểu khác -> bản nhân riêng
 fn tim(xs: slice<int>, m: int) -> Result<usize, int> {
     for i in 0..len(xs) {
-        if xs[i] == m { return Result<usize, int>{ok: true, val: i, err: 0} }
+        if xs[i] == m { return Result<usize, int> { ok: true, val: i, err: 0 } }
     }
-    return Result<usize, int>{ok: false, val: 0, err: -1}
+    return Result<usize, int> { ok: false, val: 0, err: -1 }
 }
 
 fn main() -> int {

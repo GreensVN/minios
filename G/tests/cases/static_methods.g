@@ -11,7 +11,7 @@ impl Dir {
     fn from_int(v: int) -> Dir { return v as Dir }
     fn turn(self) -> Dir {
         match self { Dir.N => { return Dir.E } Dir.E => { return Dir.S }
-                     Dir.S => { return Dir.W } Dir.W => { return Dir.N } }
+            Dir.S => { return Dir.W } Dir.W => { return Dir.N } }
     }
     fn is_vert(self) -> bool { return *self == Dir.N || *self == Dir.S }
     fn name(self) -> str {

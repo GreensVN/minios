@@ -8,12 +8,12 @@ fn main() -> int {
     println("[{}]", s[..5])
     println("[{}]", s[..])
     println("[{}]", s[0..=4])
-    println("[{}]", s[3..3])        // rỗng
-    println("[{}]", s[99..200])     // kẹp -> rỗng
-    println("[{}]", s[4..2])        // hi < lo -> rỗng
+    println("[{}]", s[3..3]) // rỗng
+    println("[{}]", s[99..200]) // kẹp -> rỗng
+    println("[{}]", s[4..2]) // hi < lo -> rỗng
     let n = 6
     println("[{}]", s[n..n + 5])
-    println("{}", s[0..5].upper())  // nối được với method str
+    println("{}", s[0..5].upper()) // nối được với method str
     println("[{}]", src()[6..])
     return 0
 }

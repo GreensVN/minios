@@ -24,9 +24,9 @@ fn ca_hai<T: Show + Area>(v: T) -> int { let _ = v.show() return v.area() }
 fn lon_hon<T: Ord>(a: T, b: T) -> T { if a > b { return a } return b }
 
 fn main() -> int {
-    println("{} {} {}", nhan(Pt{x:1,y:2}), nhan(Rect{w:2,h:3}), nhan(R))
-    println("{} {}", dt(Rect{w:4,h:5}), ca_hai(Rect{w:2,h:6}))
+    println("{} {} {}", nhan(Pt { x: 1, y: 2 }), nhan(Rect { w: 2, h: 3 }), nhan(R))
+    println("{} {}", dt(Rect { w: 4, h: 5 }), ca_hai(Rect { w: 2, h: 6 }))
     println("{} {} {}", lon_hon(3, 7), lon_hon(2.5, 1.5), lon_hon('a', 'z'))
-    println("{}", Pt{x:3,y:4}.tong())
+    println("{}", Pt { x: 3, y: 4 }.tong())
     return 0
 }

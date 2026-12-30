@@ -8,12 +8,12 @@ fn main() -> int {
     println("{}", a)
     let m: [2][3]int = [[1, 2, 3], [4, 5, 6]]
     println("{}", m)
-    println("{}", [P{x:1}, P{x:2}])
+    println("{}", [P { x: 1 }, P { x: 2 }])
     let es: [2]E = [A, B]
     println("{}", es)
     let ss: [2]str = ["hi", "yo"]
     println("{}", ss)
-    let big: [12]int = [1,2,3,4,5,6,7,8,9,10,11,12]
+    let big: [12]int = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     println("{}", big)
     println("{} rồi {}", a, "hết")
     return 0

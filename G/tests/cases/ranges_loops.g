@@ -3,12 +3,12 @@
 fn main() -> int {
     // đếm ngược với step -1
     print("ngược: ")
-    for i in 5..0 step -1 { print("{} ", i) }
+    for i in 5..0 step - 1 { print("{} ", i) }
     println("")
 
     // bao gồm cận, step -2
     print("ngược chẵn: ")
-    for i in 10..=0 step -2 { print("{} ", i) }
+    for i in 10..=0 step - 2 { print("{} ", i) }
     println("")
 
     // step động (dấu chỉ biết lúc chạy)
@@ -24,6 +24,6 @@ fn main() -> int {
 
     // sizeof bao gồm chiều mảng
     println("sizeof([10]int)={}, sizeof([3][4]int)={}, sizeof([5]char)={}",
-            sizeof([10]int), sizeof([3][4]int), sizeof([5]char))
+        sizeof([10]int), sizeof([3][4]int), sizeof([5]char))
     return 0
 }

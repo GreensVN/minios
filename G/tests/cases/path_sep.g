@@ -2,7 +2,7 @@
 enum Color { Red = 5, Green, Blue }
 struct Counter { n: int }
 impl Counter {
-    fn new() -> Counter { return Counter{n: 0} }
+    fn new() -> Counter { return Counter { n: 0 } }
     fn inc(self) { self.n += 1 }
 }
 fn main() -> int {

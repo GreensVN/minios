@@ -16,9 +16,9 @@ fn main() -> int {
     check_eq(Green, Green, "enum")
     check_eq(Point { x: 1, y: 2 }, Point { x: 1, y: 2 }, "struct")
     check_eq(Box { lo: Point { x: 0, y: 0 }, hi: Point { x: 9, y: 9 }, color: Blue },
-             Box { lo: Point { x: 0, y: 0 }, hi: Point { x: 9, y: 9 }, color: Blue },
-             "struct long")
-    assert_eq(6 * 7, 42)        // chế độ dừng: đạt nên im lặng
+        Box { lo: Point { x: 0, y: 0 }, hi: Point { x: 9, y: 9 }, color: Blue },
+        "struct long")
+    assert_eq(6 * 7, 42) // chế độ dừng: đạt nên im lặng
     assert_ne(Red, Blue)
     return test_summary()
 }
