@@ -276,7 +276,7 @@ extern fn log10(x: f64) -> f64
 extern fn hypot(x: f64, y: f64) -> f64
 
 const G_PI: f64 = 3.14159265358979323846
-const G_E:  f64 = 2.71828182845904523536
+const G_E: f64 = 2.71828182845904523536
 
 // Nội suy tuyến tính giữa a và b theo t∈[0,1]
 fn lerp(a: f64, b: f64, t: f64) -> f64 { return a + (b - a) * t }
@@ -893,7 +893,7 @@ fn hex_val(c: char) -> int {
 // So sánh xấp xỉ hai số thực trong sai số eps
 fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
     let d: f64 = a - b
-    let ad: f64 = (d < 0.0) ? -d : d
+    let ad: f64 = (d < 0.0)? - d: d
     return ad <= eps
 }
 
@@ -984,12 +984,12 @@ fn triangular(n: int) -> i64 { return sum_to(n) }
 
 // Số nhỏ nhất / lớn nhất của ba số thực
 fn max3_f(a: f64, b: f64, c: f64) -> f64 {
-    let m: f64 = (a > b) ? a : b
-    return (m > c) ? m : c
+    let m: f64 = (a > b)? a: b
+    return (m > c)? m: c
 }
 fn min3_f(a: f64, b: f64, c: f64) -> f64 {
-    let m: f64 = (a < b) ? a : b
-    return (m < c) ? m : c
+    let m: f64 = (a < b)? a: b
+    return (m < c)? m: c
 }
 
 // ============================================================================
