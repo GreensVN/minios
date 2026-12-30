@@ -9,9 +9,9 @@ fn grade(score: int) -> str {
     // match nhiều pattern + nhánh mặc định
     match score {
         9 | 10 => { return "Xuất sắc" }
-        7 | 8  => { return "Khá" }
-        5 | 6  => { return "Trung bình" }
-        _      => { return "Yếu" }
+        7 | 8 => { return "Khá" }
+        5 | 6 => { return "Trung bình" }
+        _ => { return "Yếu" }
     }
     return "?"
 }
@@ -21,14 +21,14 @@ fn day_name(d: str) -> str {
     match d {
         "mon" => { return "Thứ Hai" }
         "tue" => { return "Thứ Ba" }
-        _     => { return "Không rõ" }
+        _ => { return "Không rõ" }
     }
     return "?"
 }
 
 fn main() -> int {
     // mảng + len
-    let nums: [5]int = [10, 20, 30, 40, 50]
+    let nums: [5] int = [10, 20, 30, 40, 50]
     let mut total: int = 0
     for i in 0..len(nums) {
         total += nums[i]
@@ -44,7 +44,7 @@ fn main() -> int {
 
     // ternary
     let n: int = 7
-    let parity: str = (n % 2 == 0) ? "chẵn" : "lẻ"
+    let parity: str = (n % 2 == 0)? "chẵn": "lẻ"
     println("{} là số {}", n, parity)
 
     // builtins min/max/abs

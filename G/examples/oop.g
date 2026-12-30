@@ -13,7 +13,7 @@ impl Rect {
     }
 
     fn scale(self, k: int) {
-        self.w = self.w * k     // self là con trỏ -> tự dùng '->'
+        self.w = self.w * k // self là con trỏ -> tự dùng '->'
         self.h = self.h * k
     }
 
@@ -25,7 +25,7 @@ impl Rect {
 fn main() -> int {
     let mut r: Rect = Rect { w: 3, h: 4 }
     println("Diện tích = {}", r.area())
-    println("Vuông? {}", r.is_square())   // in true/false tự động
+    println("Vuông? {}", r.is_square()) // in true/false tự động
 
     r.scale(2)
     println("Sau scale(2): {}x{}, diện tích = {}", r.w, r.h, r.area())

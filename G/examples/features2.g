@@ -16,12 +16,12 @@ fn main() -> int {
     println("sizeof(*int)={} alignof(*int)={}", sizeof(*int), alignof(*int))
 
     println("\n== so sánh chuỗi theo NỘI DUNG ==")
-    let greeting: str = str_concat("xin ", "chào")   // chuỗi trên heap
+    let greeting: str = str_concat("xin ", "chào") // chuỗi trên heap
     println("\"xin chào\" == nối? {}", greeting == "xin chào")
     g_free(greeting)
 
     println("\n== swap + số học con trỏ ==")
-    let mut a: [6]int = [9, 1, 8, 2, 7, 3]
+    let mut a: [6] int = [9, 1, 8, 2, 7, 3]
     swap(a[0], a[5])
     print("sau swap:")
     for i in 0..6 { print(" {}", a[i]) }
@@ -46,7 +46,7 @@ fn main() -> int {
     println("\n== ngẫu nhiên tất định (cùng hạt -> cùng dãy) ==")
     rng_seed(2026)
     print("gieo 2026:")
-    for _i in 0..5 { print(" {}", rand_int(1, 7)) }   // xúc xắc
+    for _i in 0..5 { print(" {}", rand_int(1, 7)) } // xúc xắc
     println("")
     return 0
 }

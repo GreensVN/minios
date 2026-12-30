@@ -32,7 +32,7 @@ struct MultibootInfo {
 // ---- trạng thái console (BSS) ----
 let mut cur_row: int = 0
 let mut cur_col: int = 0
-let mut color: u8 = 0x0F        // trắng trên đen
+let mut color: u8 = 0x0F // trắng trên đen
 
 fn vga_cell(row: int, col: int) -> *u16 {
     return (VGA_MEM as *u16) + (row * VGA_W + col)
@@ -61,12 +61,12 @@ fn vga_scroll() {
 }
 
 fn serial_init() {
-    outb(COM1 + 1, 0x00 as u8)   // tắt ngắt
-    outb(COM1 + 3, 0x80 as u8)   // DLAB
-    outb(COM1 + 0, 0x03 as u8)   // 38400 baud
+    outb(COM1 + 1, 0x00 as u8) // tắt ngắt
+    outb(COM1 + 3, 0x80 as u8) // DLAB
+    outb(COM1 + 0, 0x03 as u8) // 38400 baud
     outb(COM1 + 1, 0x00 as u8)
-    outb(COM1 + 3, 0x03 as u8)   // 8N1
-    outb(COM1 + 2, 0xC7 as u8)   // FIFO
+    outb(COM1 + 3, 0x03 as u8) // 8N1
+    outb(COM1 + 2, 0xC7 as u8) // FIFO
 }
 
 fn serial_putc(c: char) {
@@ -107,7 +107,7 @@ fn put_hex(v: u32) {
 }
 
 fn put_uint(v: u32) {
-    let mut buf: [12]char = ['0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0']
+    let mut buf: [12] char = ['0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0']
     let mut n = v
     let mut i = 0
     if n == 0 { print_char('0'); return }

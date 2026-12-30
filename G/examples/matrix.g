@@ -3,7 +3,7 @@
 
 fn main() -> int {
     // Ma trận 3x3 (mảng 2 chiều, khởi tạo bằng literal lồng)
-    let a: [3][3]int = [
+    let a: [3][3] int = [
         [1, 2, 3],
         [4, 5, 6],
         [7, 8, 9],
@@ -27,7 +27,7 @@ fn main() -> int {
     println("Vết (trace) = {}", trace)
 
     // Chuyển vị vào ma trận mới
-    let mut t: [3][3]int = [[0,0,0],[0,0,0],[0,0,0]]
+    let mut t: [3][3] int = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]
     for i in 0..3 {
         for j in 0..3 {
             t[j][i] = a[i][j]

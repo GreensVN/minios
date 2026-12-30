@@ -8,15 +8,15 @@
 // --- Mô tả bố cục thanh ghi phần cứng bằng struct ĐÓNG GÓI (không đệm) ---
 @packed
 struct UartRegs {
-    data: u8        // offset 0  — thanh ghi dữ liệu
-    status: u8      // offset 1  — cờ trạng thái
-    control: u16    // offset 2  — điều khiển
+    data: u8 // offset 0  — thanh ghi dữ liệu
+    status: u8 // offset 1  — cờ trạng thái
+    control: u16 // offset 2  — điều khiển
 }
 
 // --- Cờ quyền (bitmask) thao tác bằng intrinsic bit ---
-const FLAG_READ:  u32 = 1
+const FLAG_READ: u32 = 1
 const FLAG_WRITE: u32 = 2
-const FLAG_EXEC:  u32 = 4
+const FLAG_EXEC: u32 = 4
 
 fn main() -> int {
     // Bố cục thanh ghi cố định lúc biên dịch (bắt sai sót ngay).
@@ -41,11 +41,11 @@ fn main() -> int {
     println("đếm 0 dẫn đầu của u32 0x0000FFFF = {}", clz(0x0000FFFF as u32))
 
     // --- Bộ nhớ thô ---
-    let mut a: [4]u32 = [10, 20, 30, 40]
-    let mut b: [4]u32 = [0, 0, 0, 0]
+    let mut a: [4] u32 = [10, 20, 30, 40]
+    let mut b: [4] u32 = [0, 0, 0, 0]
     memcpy(&b[0], &a[0], sizeof(u32) * 4)
     println("memcpy b=[{}, {}, {}, {}] giống a? {}",
-            b[0], b[1], b[2], b[3], memcmp(&a[0], &b[0], sizeof(u32) * 4) == 0)
+        b[0], b[1], b[2], b[3], memcmp(&a[0], &b[0], sizeof(u32) * 4) == 0)
 
     // --- Đo chu kỳ CPU bằng rdtsc (đọc được ở user-space) ---
     let t0 = rdtsc()
