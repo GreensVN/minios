@@ -232,9 +232,11 @@ Các mục sau **chưa được triển khai**, mới chỉ có chỗ đứng tr
 
 - backend LLVM / WASM / native;
 
-- ownership/borrow CHECKING tự động (mô hình đã hình thức hoá trong
-  docs/MEMORY.md và allocator đã thay thế được, nhưng compiler CHƯA theo dõi
-  vòng đời heap: use-after-free/double-free vẫn là UB);
+- borrow-checker toàn phần kiểu Rust (từ **v0.29.0**, `compiler/memcheck.py` đã
+  chạy phân tích luồng dữ liệu trên **G-IR CFG** để bắt `use-after-free`,
+  `double-free`, alias cục bộ, `defer`, `realloc` và rò rỉ heap nội-hàm kèm
+  tóm tắt liên-hàm nhẹ; các trường hợp xuyên struct/mảng phức tạp vẫn chưa
+  kiểm tra đầy đủ);
 - incremental compilation, IR cache, package manager, LSP;
 - backend WASM (LLVM đã có; WASM là thêm một target cho cùng đường ống).
 
