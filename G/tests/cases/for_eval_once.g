@@ -20,7 +20,7 @@ fn main() -> int {
     for i in 0..hi() {
         sum += i
     }
-    println("sum={} end_calls={}", sum, end_calls)   // sum=6 end_calls=1
+    println("sum={} end_calls={}", sum, end_calls) // sum=6 end_calls=1
 
     // Cận trên VÀ bước đều là lời gọi: mỗi cái gọi đúng 1 lần.
     let mut s2: int = 0
@@ -36,7 +36,7 @@ fn main() -> int {
         n += 10
         iters += 1
     }
-    println("iters={}", iters)   // iters=3
+    println("iters={}", iters) // iters=3
 
     return 0
 }

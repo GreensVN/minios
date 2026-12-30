@@ -25,7 +25,7 @@ fn op_by_name(name: str) -> fn(int, int) -> int {
     match name {
         "add" => { return add }
         "sub" => { return sub }
-        _     => { return mul }
+        _ => { return mul }
     }
 }
 
@@ -59,7 +59,7 @@ fn main() -> int {
     for x in xs { print("{} ", x) }
     println("")
     println("reduce add={}, reduce mul={}",
-            reduce(&xs[0], 5, 0, add), reduce(&xs[0], 5, 1, mul))
+        reduce(&xs[0], 5, 0, add), reduce(&xs[0], 5, 1, mul))
 
     // 5) trả về con trỏ hàm
     let chosen = op_by_name("sub")

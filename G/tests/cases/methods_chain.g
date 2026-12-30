@@ -24,7 +24,7 @@ fn main() -> int {
     // chuỗi method trên rvalue (origin() trả về giá trị)
     let r = origin().add(3, 4).scale(2).sum()
     println("r = {}", r)
-    println("builds = {}", builds)   // origin() chỉ chạy 1 lần
+    println("builds = {}", builds) // origin() chỉ chạy 1 lần
 
     // method không-sửa trên binding 'let' bất biến -> hợp lệ
     let v = Vec2 { x: 5, y: 5 }

@@ -4,7 +4,7 @@ fn main() -> int {
     // Modulo số thực -> fmod
     let a: f64 = 17.5
     let b: f64 = 5.0
-    println("17.5 mod 5.0 = {f}", a % b)        // 2.5
+    println("17.5 mod 5.0 = {f}", a % b) // 2.5
 
     // Số học float
     let x: f64 = 3.0

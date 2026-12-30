@@ -6,7 +6,7 @@ fn main() -> int {
     for mut x in a { x *= 10 }
     println("{} {} {}", a[0], a[2], a[3])
 
-    let mut ps: [2]P = [P{x:1, y:1}, P{x:2, y:2}]
+    let mut ps: [2]P = [P { x: 1, y: 1 }, P { x: 2, y: 2 }]
     for mut p in ps { p.x *= 100 }
     println("{} {}", ps[0].x, ps[1].x)
 
@@ -16,7 +16,7 @@ fn main() -> int {
     println("{} {}", m[0][0], m[1][0])
 
     // không 'mut' -> bản sao, mảng giữ nguyên
-    for y in a { }
+    for y in a {}
     println("{}", a[0])
     return 0
 }

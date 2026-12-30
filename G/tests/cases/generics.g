@@ -30,7 +30,7 @@ fn main() -> int {
     println("{}", pick(1, "x"))
 
     // struct qua generic (theo GIÁ TRỊ)
-    let p = id(Pt{x: 5, y: 6})
+    let p = id(Pt { x: 5, y: 6 })
     println("{}", p)
 
     // đối số kiểu TƯỜNG MINH

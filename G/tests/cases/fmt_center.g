@@ -7,6 +7,6 @@ fn main() -> int {
     println("{}", s)
     g_free(s)
     // trường mảng của struct được BUNG thay vì '[…]'
-    println("{}", P{v: [1, 2, 3], name: "p"})
+    println("{}", P { v: [1, 2, 3], name: "p" })
     return 0
 }

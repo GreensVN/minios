@@ -13,7 +13,7 @@ fn main() -> int {
 
     // ===== bộ nhớ thô (libc hosted / runtime tự cài khi freestanding) =====
     let mut buf: [8]u8 = [0, 0, 0, 0, 0, 0, 0, 0]
-    memset(&buf[0], 65, 4)              // 4 byte 'A'
+    memset(&buf[0], 65, 4) // 4 byte 'A'
     let mut dst: [8]u8 = [0, 0, 0, 0, 0, 0, 0, 0]
     memcpy(&dst[0], &buf[0], 8)
     println("memcpy dst[0]={c} memcmp={}", dst[0] as char, memcmp(&dst[0], &buf[0], 8))

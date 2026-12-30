@@ -3,7 +3,7 @@
 struct C { n: int }
 impl C {
     fn add(self, mut k: int) -> int {
-        k *= 2              // sửa bản sao, không ảnh hưởng nơi gọi
+        k *= 2 // sửa bản sao, không ảnh hưởng nơi gọi
         self.n += k
         return k
     }
@@ -16,8 +16,8 @@ fn main() -> int {
     println("{} {}", norm(3, 5), norm(9, 5))
     let a = 7
     println("{}", norm(a, 5))
-    println("{}", a)          // đối số nơi gọi KHÔNG đổi
-    let mut c = C{n: 1}
+    println("{}", a) // đối số nơi gọi KHÔNG đổi
+    let mut c = C { n: 1 }
     println("{} {}", c.add(10), c.n)
     return 0
 }

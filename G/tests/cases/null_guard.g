@@ -7,6 +7,6 @@ fn main() -> int {
     println("{} {}", p.v, p != null)
     g_free(p)
     let q: *S = null
-    println("{}", q == null)      // so sánh với null vẫn hợp lệ
+    println("{}", q == null) // so sánh với null vẫn hợp lệ
     return 0
 }

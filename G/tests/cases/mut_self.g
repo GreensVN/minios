@@ -14,8 +14,8 @@ fn main() -> int {
     a.push(10)
     a.push(20)
     a.push(30)
-    println("sum={} count={} mean={}", a.sum, a.count, a.mean())  // 60 3 20
+    println("sum={} count={} mean={}", a.sum, a.count, a.mean()) // 60 3 20
     let xs = [1, 2, 3]
-    println("scaled={}", scaled_sum(100, xs, 3, 10))              // 160
+    println("scaled={}", scaled_sum(100, xs, 3, 10)) // 160
     return 0
 }

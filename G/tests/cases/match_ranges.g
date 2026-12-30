@@ -38,7 +38,7 @@ fn main() -> int {
         println("classify({}) = {s}", x, classify(x))
     }
     println("{s} {s} {s} {s}",
-            char_kind('m'), char_kind('Q'), char_kind('4'), char_kind('#'))
+        char_kind('m'), char_kind('Q'), char_kind('4'), char_kind('#'))
     println("{s} {s} {s}", sign_name(Neg), sign_name(Zero), sign_name(Pos))
     return 0
 }
