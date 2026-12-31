@@ -17,7 +17,7 @@ struct IdtPtr {
 }
 
 @packed
-struct InterruptFrame {
+pub struct InterruptFrame {
     gs: u32,
     fs: u32,
     es: u32,
@@ -41,69 +41,10 @@ const KERNEL_CS: u16 = 0x08
 const IDT_GATE_INT32: u8 = 0x8E
 const IDT_GATE_SYSCALL: u8 = 0xEE
 
-extern fn load_idt(ptr: *IdtPtr)
-extern fn pic_send_eoi(irq: u8)
-extern fn pit_on_tick()
-extern fn serial_puts(s: str)
-extern fn serial_put_u32(n: u32)
-extern fn serial_put_hex32(n: u32)
-extern fn vga_set_color(fg: u8, bg: u8)
-extern fn vga_puts(s: str)
-extern fn vga_put_u32(n: u32)
-extern fn vga_put_hex32(n: u32)
-
-// Các stub Assembly từ boot/interrupts.asm
-extern fn isr0()
-extern fn isr1()
-extern fn isr2()
-extern fn isr3()
-extern fn isr4()
-extern fn isr5()
-extern fn isr6()
-extern fn isr7()
-extern fn isr8()
-extern fn isr9()
-extern fn isr10()
-extern fn isr11()
-extern fn isr12()
-extern fn isr13()
-extern fn isr14()
-extern fn isr15()
-extern fn isr16()
-extern fn isr17()
-extern fn isr18()
-extern fn isr19()
-extern fn isr20()
-extern fn isr21()
-extern fn isr22()
-extern fn isr23()
-extern fn isr24()
-extern fn isr25()
-extern fn isr26()
-extern fn isr27()
-extern fn isr28()
-extern fn isr29()
-extern fn isr30()
-extern fn isr31()
-
-extern fn irq0()
-extern fn irq1()
-extern fn irq2()
-extern fn irq3()
-extern fn irq4()
-extern fn irq5()
-extern fn irq6()
-extern fn irq7()
-extern fn irq8()
-extern fn irq9()
-extern fn irq10()
-extern fn irq11()
-extern fn irq12()
-extern fn irq13()
-extern fn irq14()
-extern fn irq15()
-
-extern fn syscall_int()
+import "asm_bindings"
+extern import pic_pit
+extern import serial
+extern import vga
 
 let mut idt_entries: [256]IdtEntry = [
     IdtEntry { base_low: 0, sel: 0, always0: 0, flags: 0, base_high: 0 };
@@ -182,7 +123,7 @@ fn idt_init() {
         limit: ((256 * 8) - 1) as u16,
         base: (&idt_entries[0] as usize) as u32,
     }
-    load_idt(&idt_ptr)
+    load_idt(&idt_ptr as *u8)
 }
 
 @export

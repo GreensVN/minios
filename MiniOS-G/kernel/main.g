@@ -1,22 +1,14 @@
-// MiniOS-G v0.1 — Điểm vào kernel viết hoàn toàn bằng ngôn ngữ G (v0.31.0).
+// MiniOS-G v0.1 — Điểm vào kernel viết hoàn toàn bằng ngôn ngữ G (v0.33.0).
 // Được gọi trực tiếp từ boot/entry.asm: kernel_main(magic, info).
 
 const MAGIC_MINIOS: u32 = 0x4D494E49 // 'MINI' từ Bootloader.asm
 const MAGIC_MULTIBOOT: u32 = 0x2BADB002 // Multiboot 1 từ GRUB/QEMU -kernel
 
-extern fn serial_init()
-extern fn serial_puts(s: str)
-extern fn serial_put_hex32(n: u32)
-
-extern fn vga_set_color(fg: u8, bg: u8)
-extern fn vga_clear()
-extern fn vga_puts(s: str)
-extern fn vga_put_hex32(n: u32)
-
-extern fn gdt_init()
-extern fn pic_remap()
-extern fn idt_init()
-extern fn pit_init(hz: u32)
+extern import serial
+extern import vga
+extern import gdt
+extern import pic_pit
+extern import idt
 
 fn log_line(msg: str) {
     vga_puts(msg)

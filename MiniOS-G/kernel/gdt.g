@@ -17,7 +17,7 @@ struct GdtPtr {
     base: u32,
 }
 
-extern fn load_gdt(ptr: *GdtPtr)
+import "asm_bindings"
 
 let mut gdt_entries: [5]GdtEntry = [
     GdtEntry { limit_low: 0, base_low: 0, base_mid: 0, access: 0, gran: 0, base_high: 0 },
@@ -53,5 +53,5 @@ fn gdt_init() {
         limit: ((5 * 8) - 1) as u16,
         base: (&gdt_entries[0] as usize) as u32,
     }
-    load_gdt(&gdt_ptr)
+    load_gdt(&gdt_ptr as *u8)
 }

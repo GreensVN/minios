@@ -1,5 +1,5 @@
 # =============================================================================
-#  Makefile - MiniOS-G v0.1.0 (Kernel viết bằng ngôn ngữ G v0.31.0)
+#  Makefile - MiniOS-G v0.1.0 (Kernel viết bằng ngôn ngữ G v0.32.0)
 #
 #  make            biên dịch bootloader + kernel G đa tệp + ảnh đĩa output/minios-g.img
 #  make test       kiểm tra chữ ký boot, header kernel, Multiboot 1 và bảng ký hiệu ELF
@@ -9,6 +9,7 @@
 # =============================================================================
 
 GC      ?= ../G/gc
+GBIND   ?= ../G/tools/gbind.py
 ASM     := nasm
 LD      := ld
 OBJCOPY := objcopy
@@ -17,8 +18,8 @@ QEMU    ?= qemu-system-i386
 
 ASMFLAGS_BIN := -f bin
 ASMFLAGS_ELF := -f elf32
-GFLAGS       := --freestanding -c -O2 \
-                -m32 -fno-pic -fno-pie -fno-stack-protector \
+GFLAGS       := --target=x86_32-none --freestanding -c -O2 \
+                -fno-pic -fno-pie -fno-stack-protector \
                 -fno-asynchronous-unwind-tables -mno-red-zone \
                 -mno-mmx -mno-sse -mno-sse2
 LDFLAGS      := -m elf_i386 -nostdlib -T linker.ld --no-warn-rwx-segments -z noexecstack
@@ -30,7 +31,8 @@ OUT   := output
 BOOT_SRC := boot/Bootloader.asm
 BOOT_BIN := $(BUILD)/bootloader.bin
 
-ASM_OBJS := $(BUILD)/entry.o $(BUILD)/interrupts.o
+ASM_OBJS     := $(BUILD)/entry.o $(BUILD)/interrupts.o
+ASM_BINDINGS := kernel/asm_bindings.g
 G_MODS   := vga serial gdt pic_pit idt main
 G_OBJS   := $(addprefix $(BUILD)/,$(addsuffix .o,$(G_MODS)))
 OBJS     := $(ASM_OBJS) $(G_OBJS)
@@ -57,6 +59,12 @@ $(BOOT_BIN): $(BOOT_SRC) | $(BUILD)
 $(BUILD)/%.o: boot/%.asm | $(BUILD)
 	@printf "[asm ] %s\n" $<
 	@$(ASM) $(ASMFLAGS_ELF) $< -o $@
+
+$(ASM_BINDINGS): boot/interrupts.asm $(GBIND)
+	@printf "[bind] %s -> %s\n" $< $@
+	@python3 $(GBIND) $< -o $@
+
+$(BUILD)/gdt.o $(BUILD)/idt.o: $(ASM_BINDINGS)
 
 $(BUILD)/%.o: kernel/%.g | $(BUILD)
 	@printf "[gc  ] %s\n" $<
