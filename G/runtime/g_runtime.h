@@ -104,7 +104,7 @@ G_INL void g_write_cr0(uint64_t v) { __asm__ __volatile__("mov %0, %%cr0" : : "r
 G_INL void g_write_cr3(uint64_t v) { __asm__ __volatile__("mov %0, %%cr3" : : "r"((unsigned long)v) : "memory"); }
 G_INL void g_write_cr4(uint64_t v) { __asm__ __volatile__("mov %0, %%cr4" : : "r"((unsigned long)v) : "memory"); }
 G_INL void g_invlpg(void* addr) { __asm__ __volatile__("invlpg (%0)" : : "r"(addr) : "memory"); }
-G_INL void g_wbinvd(void) { __asm__ __volatile__("wbinvd" : : "memory"); }
+G_INL void g_wbinvd(void) { __asm__ __volatile__("wbinvd" : : : "memory"); }
 G_INL uint64_t g_rdmsr(uint32_t msr) {
     uint32_t lo, hi;
     __asm__ __volatile__("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
