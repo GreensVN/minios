@@ -88,9 +88,13 @@ class LLVMBackend(IRBackend):
         self._n = 0
         self.structs = {s.name: s for s in mod.structs}
         self.enums = {e.name: dict(e.variants) for e in mod.enums}
+        self.tagged_enums = {e.name: e for e in mod.enums
+                             if getattr(e, "is_tagged", False)}
+        self._tagged_words = {}
         self._user = {f.name for f in mod.funcs if f.blocks and not f.is_extern}
         self._generated = ({f"_g_enum_{e.name}_name" for e in mod.enums}
-                           | {f"_g_eq_{s2.name}" for s2 in mod.structs})
+                           | {f"_g_eq_{s2.name}" for s2 in mod.structs}
+                           | {f"_g_eq_{en}" for en in self.tagged_enums})
 
         body = []
         self.w("; === G-IR -> LLVM IR (sinh tự động) ===")
@@ -101,15 +105,31 @@ class LLVMBackend(IRBackend):
         for st in mod.structs:
             fs = ", ".join(self.ty(ft) for _, ft in st.fields) or "i8"
             self.w(f"%{st.name} = type {{ {fs} }}")
-        if mod.structs:
+        # kiểu tagged enum: { i32 tag, [N x i64] payload } + struct cho từng biến thể có payload
+        for en in self.tagged_enums.values():
+            max_bytes = 8
+            for vn, ptypes in (en.payloads or {}).items():
+                if not ptypes:
+                    continue
+                vfs = ", ".join(self.ty(pt) for pt in ptypes)
+                self.w(f"%{en.name}__v_{vn} = type {{ {vfs} }}")
+                vbytes = sum(self._approx_sizeof(pt) for pt in ptypes)
+                if vbytes > max_bytes:
+                    max_bytes = vbytes
+            n_words = max(1, (max_bytes + 7) // 8)
+            self._tagged_words[en.name] = n_words
+            self.w(f"%{en.name} = type {{ i32, [{n_words} x i64] }}")
+        if mod.structs or self.tagged_enums:
             self.w("")
 
         # hàm tra TÊN biến thể enum (để in '{}' ra 'Red', không phải 0)
         for en in mod.enums:
             self._gen_enum_name_fn(en)
-        # so sánh bằng theo trường cho mỗi struct (assert_eq/check_eq, '==')
+        # so sánh bằng theo trường cho mỗi struct và tagged enum (assert_eq/check_eq, '==')
         for st in mod.structs:
             self._gen_struct_eq(st)
+        for en in self.tagged_enums.values():
+            self._gen_tagged_enum_eq(en)
 
         # global
         for g in mod.globals:
@@ -162,7 +182,7 @@ class LLVMBackend(IRBackend):
         if k == "float":
             return "double" if (t.bits or 64) >= 64 else "float"
         if k == "enum":
-            return "i32"
+            return f"%{t.name}" if t.name in self.tagged_enums else "i32"
         if k == "ptr":
             inner = self.ty(t.elem) if t.elem is not None else "i8"
             return ("i8*" if inner == "void" else inner + "*")
@@ -172,7 +192,7 @@ class LLVMBackend(IRBackend):
             return self.ty(t.elem) + "*"
         if k == "slice":
             return f"{{ {self.ty(t.elem)}*, i64 }}"
-        if k == "struct":
+        if k in ("struct", "closure"):
             return f"%{t.name}"
         if k == "func":
             ps = ", ".join(self.ty(p) for p in (t.params or ())) or ""
@@ -181,9 +201,43 @@ class LLVMBackend(IRBackend):
             return "i8*"
         return "i32"
 
+    def _approx_sizeof(self, t, _seen=None) -> int:
+        if t is None:
+            return 8
+        k = t.kind
+        if k in ("bool", "char"):
+            return 8
+        if k in ("int", "float"):
+            return max(8, ((t.bits or 32) + 7) // 8)
+        if k in ("ptr", "str", "func", "null"):
+            return 8
+        if k == "slice":
+            return 16
+        if k == "array" and isinstance(t.n, int):
+            return max(8, t.n * self._approx_sizeof(t.elem, _seen))
+        seen = set() if _seen is None else set(_seen)
+        if k == "struct" and t.name not in seen:
+            seen.add(t.name)
+            st = self.structs.get(t.name)
+            return max(8, sum(self._approx_sizeof(ft, seen) for _, ft in (st.fields if st else ())))
+        if k == "enum":
+            if t.name in self.tagged_enums and t.name not in seen:
+                seen.add(t.name)
+                en = self.tagged_enums[t.name]
+                mb = max((sum(self._approx_sizeof(pt, seen) for pt in pts)
+                          for pts in (en.payloads or {}).values() if pts), default=8)
+                return 8 + max(8, ((mb + 7) // 8) * 8)
+            return 8
+        return 8
+
     def _gen_enum_name_fn(self, en):
-        self.w(f"define i8* @_g_enum_{en.name}_name(i32 %v) {{")
-        self.w("entry:")
+        if en.name in self.tagged_enums:
+            self.w(f"define i8* @_g_enum_{en.name}_name(%{en.name} %e) {{")
+            self.w("entry:")
+            self.w(f"  %v = extractvalue %{en.name} %e, 0")
+        else:
+            self.w(f"define i8* @_g_enum_{en.name}_name(i32 %v) {{")
+            self.w("entry:")
         seen, arms = set(), []
         for vn, vv in en.variants:
             if vv in seen:
@@ -224,7 +278,7 @@ class LLVMBackend(IRBackend):
             k = fty.kind if fty is not None else "int"
             if k == "float":
                 self.w(f"  {c} = fcmp oeq {self.ty(fty)} {av}, {bv}")
-            elif k == "struct":
+            elif k in ("struct", "closure") or (k == "enum" and fty.name in self.tagged_enums):
                 self.w(f"  {c} = call i1 @_g_eq_{fty.name}"
                        f"({self.ty(fty)} {av}, {self.ty(fty)} {bv})")
             elif k == "str":
@@ -243,6 +297,75 @@ class LLVMBackend(IRBackend):
                 self.w(f"  {r} = and i1 {acc}, {c}")
                 acc = r
         self.w(f"  ret i1 {acc}")
+        self.w("}")
+        self.w("")
+
+    def _gen_tagged_enum_eq(self, en):
+        n = f"%{en.name}"
+        nw = self._tagged_words.get(en.name, 1)
+        self.w(f"define i1 @_g_eq_{en.name}({n} %a, {n} %b) {{")
+        self.w("entry:")
+        self.w(f"  %ta = extractvalue {n} %a, 0")
+        self.w(f"  %tb = extractvalue {n} %b, 0")
+        self.w("  %same = icmp eq i32 %ta, %tb")
+        self.w("  br i1 %same, label %eq_chk, label %eq_no")
+        self.w("eq_no:")
+        self.w("  ret i1 false")
+        self.w("eq_chk:")
+        payload_arms = [(vn, vv, en.payloads[vn])
+                        for vn, vv in en.variants
+                        if (en.payloads or {}).get(vn)]
+        if not payload_arms:
+            self.w("  ret i1 true")
+            self.w("}")
+            self.w("")
+            return
+        self.w(f"  %sa = alloca {n}")
+        self.w(f"  store {n} %a, {n}* %sa")
+        self.w(f"  %sb = alloca {n}")
+        self.w(f"  store {n} %b, {n}* %sb")
+        self.w(f"  %ra = getelementptr {n}, {n}* %sa, i64 0, i32 1")
+        self.w(f"  %rb = getelementptr {n}, {n}* %sb, i64 0, i32 1")
+        labs = " ".join(f"i32 {vv}, label %eq_v_{i}"
+                        for i, (_, vv, _) in enumerate(payload_arms))
+        self.w(f"  switch i32 %ta, label %eq_yes [ {labs} ]")
+        for i, (vn, _, ptypes) in enumerate(payload_arms):
+            vty = f"%{en.name}__v_{vn}"
+            self.w(f"eq_v_{i}:")
+            pa, pb = self.tmp("va"), self.tmp("vb")
+            self.w(f"  {pa} = bitcast [{nw} x i64]* %ra to {vty}*")
+            self.w(f"  {pb} = bitcast [{nw} x i64]* %rb to {vty}*")
+            acc = None
+            for fi, fty in enumerate(ptypes):
+                lt = self.ty(fty)
+                fpa, fpb = self.tmp("fpa"), self.tmp("fpb")
+                av, bv = self.tmp("fa"), self.tmp("fb")
+                self.w(f"  {fpa} = getelementptr {vty}, {vty}* {pa}, i64 0, i32 {fi}")
+                self.w(f"  {fpb} = getelementptr {vty}, {vty}* {pb}, i64 0, i32 {fi}")
+                self.w(f"  {av} = load {lt}, {lt}* {fpa}")
+                self.w(f"  {bv} = load {lt}, {lt}* {fpb}")
+                c = self.tmp("ec")
+                k = fty.kind if fty is not None else "int"
+                if k == "float":
+                    self.w(f"  {c} = fcmp oeq {lt} {av}, {bv}")
+                elif k in ("struct", "closure") or (k == "enum" and fty.name in self.tagged_enums):
+                    self.w(f"  {c} = call i1 @_g_eq_{fty.name}({lt} {av}, {lt} {bv})")
+                elif k == "str":
+                    self._decl("g_str_eq", "declare i1 @g_str_eq(i8*, i8*)")
+                    self.w(f"  {c} = call i1 @g_str_eq(i8* {av}, i8* {bv})")
+                elif k in ("array", "slice"):
+                    self.w(f"  {c} = icmp eq i1 true, true")
+                else:
+                    self.w(f"  {c} = icmp eq {lt} {av}, {bv}")
+                if acc is None:
+                    acc = c
+                else:
+                    r = self.tmp("ex")
+                    self.w(f"  {r} = and i1 {acc}, {c}")
+                    acc = r
+            self.w(f"  ret i1 {acc}")
+        self.w("eq_yes:")
+        self.w("  ret i1 true")
         self.w("}")
         self.w("")
 
@@ -266,7 +389,8 @@ class LLVMBackend(IRBackend):
             return "null"
         if t.kind == "float":
             return "0.0"
-        if t.kind in ("array", "struct", "slice"):
+        if t.kind in ("array", "struct", "slice") or (
+                t.kind == "enum" and t.name in self.tagged_enums):
             return "zeroinitializer"
         return "0"
 
@@ -462,7 +586,28 @@ class LLVMBackend(IRBackend):
             return
         if op == "fieldaddr":
             sname = ins.extra.get("struct")
+            if sname is None and A[0].type is not None and A[0].type.elem is not None:
+                sname = A[0].type.elem.name
             fname = ins.extra.get("field") or A[1].const
+            if sname in self.tagged_enums:
+                if fname == "tag":
+                    self.w(f"  {d} = getelementptr %{sname}, %{sname}* "
+                           f"{self.val(A[0], env)}, i64 0, i32 0")
+                    return
+                if fname.startswith("data."):
+                    parts = fname.split(".")
+                    vn = parts[1]
+                    pidx = int(parts[2].lstrip("_"))
+                    nw = self._tagged_words.get(sname, 1)
+                    vty = f"%{sname}__v_{vn}"
+                    raw = self.tmp("eraw")
+                    vp = self.tmp("evp")
+                    self.w(f"  {raw} = getelementptr %{sname}, %{sname}* "
+                           f"{self.val(A[0], env)}, i64 0, i32 1")
+                    self.w(f"  {vp} = bitcast [{nw} x i64]* {raw} to {vty}*")
+                    self.w(f"  {d} = getelementptr {vty}, {vty}* {vp}, i64 0, i32 {pidx}")
+                    return
+                raise BackendError(f"trường tagged enum không hợp lệ: '{sname}.{fname}'")
             st = self.structs.get(sname)
             if st is None:
                 raise BackendError(f"struct chưa biết: '{sname}'")
@@ -826,6 +971,14 @@ class LLVMBackend(IRBackend):
             return
         if name == "slice_ptr":
             self.w(f"  {d} = extractvalue {self.tv(A[0], env)}, 0")
+            return
+        if name == "panic":
+            self._decl("g_panic", "declare void @g_panic_ext(i8*)")
+            if A:
+                self.w(f"  call void @g_panic_ext({self.tv(A[0], env)})")
+            else:
+                z = self.sconst("panic")
+                self.w(f"  call void @g_panic_ext(i8* {z})")
             return
         # ---- Native LLVM bit intrinsics (không cần C-shim g_ll_*) ----
         if name in ("popcount", "clz", "ctz", "bswap"):
