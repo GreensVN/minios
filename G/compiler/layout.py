@@ -48,11 +48,12 @@ class Layout:
     `structs`: {tên: [(tên_trường, GType)]}, `attrs`: {tên: {"packed", "align"}}.
     """
 
-    def __init__(self, target, structs=None, struct_attrs=None):
+    def __init__(self, target, structs=None, struct_attrs=None, enum_payloads=None):
         self.target = target
         self.ptr_size = target.ptr_bits // 8
         self.structs = structs or {}
         self.struct_attrs = struct_attrs or {}
+        self.enum_payloads = enum_payloads or {}
         self._cache = {}
         self._in_progress = set()
 
@@ -73,8 +74,8 @@ class Layout:
             # target G hỗ trợ; kiến trúc Harvard sẽ cần tách ra).
             return self.ptr_size, self.ptr_size
 
-        if k == "slice":
-            # slice<T> = { T* ptr; usize len } — hai từ máy, căn theo con trỏ.
+        if k in ("slice", "closure"):
+            # slice<T> = { T* ptr; usize len } & Fn(...) = { fn_ptr; void* env }.
             return self.ptr_size * 2, self.ptr_size
 
         if k in ("int", "float", "char", "bool"):
@@ -90,7 +91,10 @@ class Layout:
             return sa
 
         if k == "enum":
-            # enum của G hạ thành 'enum' C -> cỡ int (ABI System V).
+            payloads = self.enum_payloads.get(ty.name)
+            if payloads and any(payloads.values()):
+                return self._tagged_enum_size_align(ty.name, payloads)
+            # enum thường của G hạ thành 'enum' C -> cỡ int (ABI System V).
             return _FIXED["i32"]
 
         if k == "array":
@@ -158,6 +162,46 @@ class Layout:
             self._in_progress.discard(sname)
 
 
+    def _tagged_enum_size_align(self, ename: str, payloads: dict):
+        key = ("enum", ename)
+        hit = self._cache.get(key)
+        if hit is not None:
+            return hit[0], hit[1]
+        if key in self._in_progress:
+            raise LayoutError(
+                f"enum '{ename}' chứa chính nó theo giá trị (bố cục vô hạn)")
+        self._in_progress.add(key)
+        try:
+            u_size = 0
+            u_align = 1
+            for vname, pts in payloads.items():
+                if not pts:
+                    continue
+                off = 0
+                va = 1
+                for fty in pts:
+                    fsz, fal = self._size_align(fty)
+                    if fal > va:
+                        va = fal
+                    off = _round_up(off, fal)
+                    off += fsz
+                vsz = _round_up(off, va)
+                if vsz > u_size:
+                    u_size = vsz
+                if va > u_align:
+                    u_align = va
+            u_size = _round_up(u_size, u_align)
+            # struct { int32_t tag; union { ... } data; }
+            tag_sz, tag_al = _FIXED["i32"]
+            total_align = max(tag_al, u_align)
+            data_off = _round_up(tag_sz, u_align)
+            total = _round_up(data_off + u_size, total_align)
+            self._cache[key] = (total, total_align, [])
+            return total, total_align
+        finally:
+            self._in_progress.discard(key)
+
+
 def _round_up(v, a):
     return v if a <= 1 else ((v + a - 1) // a) * a
 
@@ -167,4 +211,5 @@ def from_checker(checker):
     attrs = {}
     for name, a in getattr(checker, "struct_attrs", {}).items():
         attrs[name] = a
-    return Layout(checker.target, checker.structs_ordered(), attrs)
+    return Layout(checker.target, checker.structs_ordered(), attrs,
+                  getattr(checker, "enum_payloads", None))

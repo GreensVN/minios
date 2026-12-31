@@ -179,6 +179,17 @@ class TestTargetDependent(unittest.TestCase):
         self.assertEqual(lay.size_of(T.GType("struct", name="P")), 8)
         self.assertEqual(lay.size_of(T.GType("struct", name="S")), 8)
 
+    def test_x86_32_none(self):
+        tg = TG.get("x86_32-none")
+        self.assertEqual(tg.ptr_bits, 32)
+        self.assertTrue(tg.has(TG.CAP_PORT_IO))
+        self.assertTrue(tg.has(TG.CAP_CONTROL_REGS))
+        _, lay = g_layout(self.SRC, tg)
+        self.assertEqual(lay.size_of(T.GType("struct", name="P")), 8)
+        self.assertEqual(lay.size_of(T.GType("struct", name="S")), 8)
+        _, ck = build("static_assert(sizeof(usize) == 4)\nfn main() -> int { return 0 }", tg)
+        self.assertEqual(ck.primitives["usize"].bits, 32)
+
     def test_usize_width_follows_target(self):
         _, ck64 = build("fn main() -> int { return 0 }",
                         TG.TARGETS["x86_64-linux"])
