@@ -82,24 +82,32 @@ class CIRBackend(IRBackend):
         self._empty_structs = {st.name for st in mod.structs if not st.fields}
         self._fn_params = {self.fn_name(fn): [p.type for p in fn.params] for fn in mod.funcs}
         self.out = []
-        # Hàm do NGƯỜI DÙNG định nghĩa (có thân, không phải main/extern) là
-        # những hàm duy nhất được đổi tên; mọi callee khác là ký hiệu runtime
-        # hoặc extern và phải giữ nguyên.
+        # Hàm do NGƯỜI DÙNG định nghĩa (có thân, không phải main/extern/@export)
+        # là những hàm duy nhất được đổi tên; mọi callee khác là ký hiệu runtime,
+        # extern, hoặc @export và phải giữ nguyên tên C ABI.
         self._user_fns = {f.name for f in mod.funcs
-                          if not f.is_extern and f.blocks and f.name != "main"}
+                          if ((not f.is_extern and f.blocks) or (f.is_extern and f.is_pub))
+                          and f.name != "main"
+                          and not self._has_attr(f, "export")}
+        self._raw_globals = {g.name for g in mod.globals
+                             if (g.is_extern and not g.is_pub) or self._has_attr(g, "export")}
         self.w("// === Sinh tự động bởi trình biên dịch G (backend c-ir) ===")
         self.w('#include "g_runtime.h"')
         self.w("")
 
-        # 1) enum
-        for en in mod.enums:
+        plain_enums = [e for e in mod.enums if not getattr(e, "is_tagged", False)]
+        tagged_enums = [e for e in mod.enums if getattr(e, "is_tagged", False)]
+        self._tagged_enums = {e.name for e in tagged_enums}
+
+        # 1) plain enum (C-style)
+        for en in plain_enums:
             vs = ", ".join(f"{self.cn(n)} = {v}" for n, v in en.variants)
             self.w(f"typedef enum {{ {vs} }} {self.cn(en.name)};")
-        if mod.enums:
+        if plain_enums:
             self.w("")
 
-        # 1b) hàm tra TÊN biến thể cho mỗi enum (để in '{}' ra 'Red', không phải 0)
-        for en in mod.enums:
+        # 1b) hàm tra TÊN biến thể cho mỗi plain enum
+        for en in plain_enums:
             self.w(f"static inline const char* _g_enum_{self.cn(en.name)}_name"
                    f"({self.cn(en.name)} v) {{")
             self.indent += 1
@@ -116,52 +124,118 @@ class CIRBackend(IRBackend):
             self.w('return "?";')
             self.indent -= 1
             self.w("}")
-        if mod.enums:
+        if plain_enums:
             self.w("")
 
-        # 2) forward-decl struct + typedef slice (chữ ký cần)
+        # 2) forward-decl struct + tagged enum + typedef slice (chữ ký cần)
         for st in mod.structs:
             self.w(f"typedef struct {self.cn(st.name)} {self.cn(st.name)};")
+        for en in tagged_enums:
+            self.w(f"typedef struct {self.cn(en.name)} {self.cn(en.name)};")
         slice_at = len(self.out)
-        if mod.structs:
+        if mod.structs or tagged_enums:
             self.w("")
 
-        # 3) định nghĩa struct
-        for st in mod.structs:
-            bits = []
-            if st.packed:
-                bits.append("packed")
-            if st.align:
-                bits.append(f"aligned({st.align})")
-            # Thuộc tính đặt SAU dấu '}' đóng struct. Đặt sau tên tag thì GCC
-            # báo "expected identifier or '(' before '{'".
-            attr = f" __attribute__(({', '.join(bits)}))" if bits else ""
-            self.w(f"struct {self.cn(st.name)} {{")
-            self.indent += 1
-            for fname, fty in st.fields:
-                self.w(self.c_decl(fty, self.cn(fname)) + ";")
-            self.indent -= 1
-            self.w("}" + attr + ";")
-        if mod.structs:
-            self.w("")
-
-        # 3b) So sánh BẰNG theo từng trường cho mỗi struct (assert_eq/check_eq).
-        #     Sinh theo đúng thứ tự khai báo trong module: struct lồng đã được
-        #     irgen đặt trước struct chứa nó.
-        for st in mod.structs:
-            self.w(f"static inline bool _g_eq_{self.cn(st.name)}"
-                   f"({self.cn(st.name)} _a, {self.cn(st.name)} _b) {{")
-            self.indent += 1
-            if not st.fields:
-                self.w("(void)_a; (void)_b; return true;")
+        # 3) định nghĩa struct & tagged enum theo thứ tự topo phụ thuộc giá trị
+        ordered_types = self._topo_sort_records(mod.structs, tagged_enums)
+        for item in ordered_types:
+            if isinstance(item, I.StructLayout):
+                st = item
+                bits = []
+                if st.packed:
+                    bits.append("packed")
+                if st.align:
+                    bits.append(f"aligned({st.align})")
+                attr = f" __attribute__(({', '.join(bits)}))" if bits else ""
+                self.w(f"struct {self.cn(st.name)} {{")
+                self.indent += 1
+                for fname, fty in st.fields:
+                    self.w(self.c_decl(fty, self.cn(fname)) + ";")
+                self.indent -= 1
+                self.w("}" + attr + ";")
             else:
-                conds = [self._field_eq(fty, f"_a.{self.cn(fn)}",
-                                        f"_b.{self.cn(fn)}")
-                         for fn, fty in st.fields]
-                self.w("return " + " && ".join(conds) + ";")
+                en = item
+                self.w(f"struct {self.cn(en.name)} {{")
+                self.indent += 1
+                self.w("int32_t tag;")
+                self.w("union {")
+                self.indent += 1
+                for vn, _vv in en.variants:
+                    pts = en.payloads.get(vn)
+                    if not pts:
+                        continue
+                    self.w("struct {")
+                    self.indent += 1
+                    for idx, pty in enumerate(pts):
+                        self.w(self.c_decl(pty, f"_{idx}") + ";")
+                    self.indent -= 1
+                    self.w(f"}} {self.cn(vn)};")
+                self.indent -= 1
+                self.w("} data;")
+                self.indent -= 1
+                self.w("};")
+        if ordered_types:
+            self.w("")
+
+        # 3a) hàm tra TÊN biến thể cho tagged enum (in '{}' ra 'Circle', 'Point'...)
+        for en in tagged_enums:
+            self.w(f"static inline const char* _g_enum_{self.cn(en.name)}_name"
+                   f"({self.cn(en.name)} v) {{")
+            self.indent += 1
+            self.w("switch ((long long)v.tag) {")
+            self.indent += 1
+            seen = set()
+            for vn, vv in en.variants:
+                if vv in seen:
+                    continue
+                seen.add(vv)
+                self.w(f'case {vv}: return "{vn}";')
             self.indent -= 1
             self.w("}")
-        if mod.structs:
+            self.w('return "?";')
+            self.indent -= 1
+            self.w("}")
+        if tagged_enums:
+            self.w("")
+
+        # 3b) So sánh BẰNG theo từng trường cho struct & tagged enum (theo thứ tự topo).
+        for item in ordered_types:
+            if isinstance(item, I.StructLayout):
+                st = item
+                self.w(f"static inline bool _g_eq_{self.cn(st.name)}"
+                       f"({self.cn(st.name)} _a, {self.cn(st.name)} _b) {{")
+                self.indent += 1
+                if not st.fields:
+                    self.w("(void)_a; (void)_b; return true;")
+                else:
+                    conds = [self._field_eq(fty, f"_a.{self.cn(fn)}",
+                                            f"_b.{self.cn(fn)}")
+                             for fn, fty in st.fields]
+                    self.w("return " + " && ".join(conds) + ";")
+                self.indent -= 1
+                self.w("}")
+            else:
+                en = item
+                self.w(f"static inline bool _g_eq_{self.cn(en.name)}"
+                       f"({self.cn(en.name)} _a, {self.cn(en.name)} _b) {{")
+                self.indent += 1
+                self.w("if (_a.tag != _b.tag) return false;")
+                self.w("switch (_a.tag) {")
+                self.indent += 1
+                for vn, vv in en.variants:
+                    pts = en.payloads.get(vn)
+                    if not pts:
+                        continue
+                    conds = [self._field_eq(pty, f"_a.data.{self.cn(vn)}._{idx}",
+                                            f"_b.data.{self.cn(vn)}._{idx}")
+                             for idx, pty in enumerate(pts)]
+                    self.w(f"case {vv}: return " + " && ".join(conds) + ";")
+                self.w("default: return true;")
+                self.indent -= 1
+                self.w("}")
+                self.indent -= 1
+                self.w("}")
+        if ordered_types:
             self.w("")
 
         slice_print_at = len(self.out)
@@ -230,7 +304,7 @@ class CIRBackend(IRBackend):
             return self.c_type(ty.elem) + "*"
         if ty.kind == "func":
             return self._fnptr_typedef(ty)
-        if ty.kind in ("struct", "enum"):
+        if ty.kind in ("struct", "enum", "closure"):
             if ty.name in T.BUILTIN_STRUCT_C:
                 return T.BUILTIN_STRUCT_C[ty.name]
             return self.cn(ty.name)
@@ -287,11 +361,63 @@ class CIRBackend(IRBackend):
         suffix = "".join(f"[{d}]" for d in dims)
         return f"{self.c_type(cur)} (*{name}){suffix}"
 
+    @staticmethod
+    def _has_attr(node, name: str) -> bool:
+        return any(getattr(a, "name", "") == name
+                   for a in (getattr(node, "attrs", None) or ()))
+
+    @classmethod
+    def _c_attrs(cls, attrs, extra=()) -> str:
+        bits = list(extra)
+        for a in (attrs or ()):
+            nm = getattr(a, "name", "")
+            args = getattr(a, "args", None) or ()
+            if nm == "used":
+                bits.append("used")
+            elif nm == "noreturn":
+                bits.append("noreturn")
+            elif nm == "naked":
+                bits.append("naked")
+            elif nm == "interrupt":
+                bits.append("interrupt")
+            elif nm == "inline":
+                bits.append("always_inline")
+            elif nm == "section" and args:
+                val = getattr(args[0], "value", None)
+                if isinstance(val, str):
+                    esc = val.replace("\\", "\\\\").replace('"', '\\"')
+                    bits.append(f'section("{esc}")')
+            elif nm in ("align", "aligned") and args:
+                av = args[0]
+                v = getattr(av, "const_value", None)
+                if v is None and hasattr(av, "value"):
+                    try:
+                        v = int(av.value, 0)
+                    except (TypeError, ValueError):
+                        v = None
+                if isinstance(v, int) and v > 0:
+                    bits.append(f"aligned({v})")
+        return f"__attribute__(({', '.join(bits)}))" if bits else ""
+
     def signature(self, f: I.Func) -> str:
         ps = ", ".join(self.decl_of(p.type, self.cn(p.name))
                        for p in f.params) or "void"
-        q = "extern " if f.is_extern else ""
-        return f"{q}{self.c_type(f.ret)} {self.fn_name(f)}({ps})"
+        is_pub = (f.is_extern or f.is_pub or f.name == "main"
+                  or self._has_attr(f, "export") or self._has_attr(f, "used"))
+        parts = []
+        extra_attrs = []
+        if f.is_extern:
+            parts.append("extern")
+        elif not is_pub:
+            parts.append("static")
+            extra_attrs.append("unused")
+        if not f.is_extern and self._has_attr(f, "inline"):
+            parts.append("inline")
+        attr_s = self._c_attrs(getattr(f, "attrs", None), extra_attrs)
+        if attr_s:
+            parts.append(attr_s)
+        prefix = (" ".join(parts) + " ") if parts else ""
+        return f"{prefix}{self.c_type(f.ret)} {self.fn_name(f)}({ps})"
 
     # ------------------------------------------------------------------
     _PRINT_ARRAY_MAX = 8
@@ -335,6 +461,37 @@ class CIRBackend(IRBackend):
         ]
         return fn
 
+    @staticmethod
+    def _topo_sort_records(structs, tagged_enums):
+        """Sắp xếp topo struct và tagged enum theo phụ thuộc giá trị (nhúng trực tiếp)."""
+        items = list(structs) + list(tagged_enums)
+        by_name = {it.name: it for it in items}
+        def _val_deps(ty):
+            if ty is None:
+                return ()
+            if ty.kind in ("struct", "enum") and ty.name in by_name:
+                return (ty.name,)
+            if ty.kind == "array" and isinstance(ty.n, int):
+                return _val_deps(ty.elem)
+            return ()
+        out, state = [], {}
+        def visit(name):
+            st = state.get(name, 0)
+            if st:
+                return
+            state[name] = 1
+            it = by_name[name]
+            tys = ([fty for _, fty in it.fields] if isinstance(it, I.StructLayout)
+                   else [pt for pts in it.payloads.values() for pt in pts])
+            for t in tys:
+                for dep in _val_deps(t):
+                    visit(dep)
+            state[name] = 2
+            out.append(it)
+        for it in items:
+            visit(it.name)
+        return out
+
     def _field_eq(self, ty, l, r) -> str:
         """So sánh bằng MỘT trường (theo GType)."""
         if ty is None:
@@ -345,21 +502,28 @@ class CIRBackend(IRBackend):
             return f"(({l}).ptr == ({r}).ptr && ({l}).len == ({r}).len)"
         if ty.kind == "struct":
             return f"_g_eq_{self.cn(ty.name)}({l}, {r})"
+        if ty.kind == "enum" and ty.name in getattr(self, "_tagged_enums", ()):
+            return f"_g_eq_{self.cn(ty.name)}({l}, {r})"
         if ty.kind == "str" or (ty.kind == "ptr" and ty.elem is not None
                                 and ty.elem.kind == "char"):
             return f"g_str_eq({l}, {r})"
         return f"(({l}) == ({r}))"
 
     def gen_global(self, g: I.Global):
+        raw = (g.is_extern and not g.is_pub) or self._has_attr(g, "export")
+        gname = g.name if raw else self.cn(g.name)
+        attr_s = self._c_attrs(getattr(g, "attrs", None))
+        ap = f"{attr_s} " if attr_s else ""
         if g.is_extern:
-            self.w(f"extern {self.c_decl(g.type, self.cn(g.name))};")
+            self.w(f"extern {ap}{self.c_decl(g.type, gname)};")
             return
         init = ""
         if isinstance(g.init, list):
             init = " = { " + ", ".join(self.val(v) for v in g.init) + " }"
         elif g.init is not None:
             init = f" = {self.val(g.init)}"
-        self.w(f"static {self.c_decl(g.type, self.cn(g.name))}{init};")
+        storage = "" if ((g.is_pub and not g.is_const) or self._has_attr(g, "export")) else "static "
+        self.w(f"{storage}{ap}{self.c_decl(g.type, gname)}{init};")
 
     # ------------------------------------------------------------------
     # giá trị
@@ -400,10 +564,9 @@ class CIRBackend(IRBackend):
         return name in cls._runtime_syms
 
     def fn_name(self, f: I.Func) -> str:
-        """Tên C của một hàm. 'main' và ký hiệu 'extern' GIỮ NGUYÊN tên (điểm
-        vào của chương trình / ký hiệu do nơi khác định nghĩa) — đổi tên chúng
-        sẽ làm hỏng liên kết."""
-        if f.name == "main" or f.is_extern:
+        """Tên C của một hàm. 'main', 'extern', và '@export' GIỮ NGUYÊN tên
+        (điểm vào / ký hiệu ABI xuất-nhập) — đổi tên chúng sẽ làm hỏng liên kết."""
+        if f.name == "main" or (f.is_extern and not f.is_pub) or self._has_attr(f, "export"):
             return f.name
         return self.cn(f.name)
 
@@ -431,7 +594,8 @@ class CIRBackend(IRBackend):
             # global CHÍNH LÀ ô nhớ. Lấy địa chỉ để hai mô hình khớp nhau: khi đó
             # 'load @x' thành '*(&x)' — hợp lệ và trình biên dịch C rút gọn ngay.
             # Với mảng, '&arr' đúng kiểu 'T(*)[N]' như IR mô tả.
-            return f"(&{self.cn(v.name)})"
+            gname = v.name if v.name in getattr(self, "_raw_globals", ()) else self.cn(v.name)
+            return f"(&{gname})"
         if v.kind == "func":
             return self.cn(v.name) if v.name in self._user_fns else v.name
         if v.kind == "strlit":
@@ -662,7 +826,11 @@ class CIRBackend(IRBackend):
                 else:
                     self.w(f"{d} = &(({a[0]})[{a[1]}]);")
         elif op == "fieldaddr":
-            fld = self.cn(ins.extra.get("field") or ins.args[1].const)
+            raw_fld = ins.extra.get("field") or ins.args[1].const
+            if isinstance(raw_fld, str) and "." in raw_fld:
+                fld = ".".join(self.cn(seg) for seg in raw_fld.split("."))
+            else:
+                fld = self.cn(raw_fld)
             dt = ins.type
             if (dt is not None and dt.kind == "ptr" and dt.elem is not None
                     and dt.elem.kind == "array" and isinstance(dt.elem.n, int)):
