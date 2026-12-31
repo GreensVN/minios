@@ -20,7 +20,8 @@ class Type:
     resolved: Optional[object] = None    # GType do checker phân giải (irgen dùng lại)
     slice_elem: Optional[object] = None  # slice<T>: kiểu phần tử T
     slice_mut: bool = False        # 'mut slice<T>': cho phép ghi qua slice
-    is_fn: bool = False            # True nếu là kiểu con trỏ hàm: fn(P...) -> R
+    is_fn: bool = False            # True nếu là kiểu con trỏ hàm/closure: fn(...) / Fn(...)
+    is_closure: bool = False       # True nếu là kiểu closure fat-pointer: Fn(P...) -> R
     fn_params: Optional[list] = None  # list[Type] tham số của kiểu hàm
     fn_ret: Optional[object] = None   # Type trả về của kiểu hàm (None = void)
     line: int = 0
@@ -38,6 +39,13 @@ class Program:
 class Attr:                     # @name | @name(arg, ...)  — thuộc tính C/ABI
     name: str
     args: list = field(default_factory=list)   # list[expr]
+    line: int = 0
+    col: int = 0
+
+
+@dataclass
+class StaticAssert:             # static_assert(cond[, "msg"]) cấp toàn cục
+    args: list = field(default_factory=list)
     line: int = 0
     col: int = 0
 
@@ -61,6 +69,7 @@ class Function:
     type_bounds: dict = field(default_factory=dict)
     is_comptime: bool = False
     is_extern: bool = False
+    is_pub: bool = False
     recv: Optional[str] = None     # tên struct nếu là method (impl)
     attrs: list = field(default_factory=list)   # list[Attr]
     line: int = 0
@@ -74,6 +83,7 @@ class StructDef:
     attrs: list = field(default_factory=list)   # list[Attr]
     #: Tham số kiểu của struct generic: 'struct Pair<A, B> { ... }'.
     type_params: list = field(default_factory=list)
+    is_pub: bool = False
     line: int = 0
     col: int = 0
 
@@ -82,6 +92,9 @@ class StructDef:
 class EnumDef:
     name: str
     variants: list      # list[(tên, giá_trị_hoặc_None)]
+    payloads: dict = field(default_factory=dict)  # {tên_biến_thể: list[A.Type]}
+    type_params: list = field(default_factory=list)  # 'enum Option<T>' -> ['T']
+    is_pub: bool = False
     line: int = 0
     col: int = 0
 
@@ -106,6 +119,7 @@ class TraitDef:
     động: không có vtable, không boxing. Xem docs/TRAITS.md."""
     name: str
     methods: list = field(default_factory=list)   # list[Function] (không thân)
+    is_pub: bool = False
     line: int = 0
     col: int = 0
 
@@ -119,6 +133,7 @@ class GlobalVar:
     is_const: bool
     is_extern: bool = False     # 'extern let/const': ký hiệu định nghĩa nơi khác
                                 # (assembly/linker script) — chỉ khai báo, không cấp
+    is_pub: bool = False
     attrs: list = field(default_factory=list)   # list[Attr]
     line: int = 0
     col: int = 0
@@ -445,6 +460,17 @@ class Slice:
     lo: object
     hi: object
     inclusive: bool = False
+    line: int = 0
+    col: int = 0
+
+
+@dataclass
+class Lambda:
+    params: list           # list[Param] (Param.type có thể là None nếu suy từ ngữ cảnh)
+    ret: Optional[Type]
+    body: list             # danh sách câu lệnh (khi là khối { ... })
+    is_expr_body: bool = False
+    expr_body: object = None  # biểu thức gốc khi viết '|x| expr'
     line: int = 0
     col: int = 0
 

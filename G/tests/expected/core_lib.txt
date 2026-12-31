@@ -1,0 +1,5 @@
+align=8192 pop=8 log2=10
+gcd=6 prime=true fib=55
+hex=15 upper=G
+sorted=true idx=3
+rb len=1 b0=65 b1=66

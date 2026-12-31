@@ -1,1 +1,1 @@
-lỗi kiểu/ngữ nghĩa: không thể dùng '+' giữa 'str' và 'int'
+lỗi kiểu/ngữ nghĩa: không thể dùng '+' giữa 'str' và 'int' (G không nối chuỗi bằng '+' — dùng str_concat)

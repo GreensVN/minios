@@ -48,12 +48,12 @@
         "glsp.pythonPath": {
           "type": "string",
           "default": "python3",
-          "description": "Đường dẫn tới trình thông dịch Python dùng để chạy tools/glsp.py."
+          "description": "Đường dẫn tới trình thông dịch Python dùng để chạy tools/glsp/__main__.py."
         },
         "glsp.serverPath": {
           "type": "string",
           "default": "",
-          "description": "Đường dẫn tùy chọn tới tools/glsp.py (hỗ trợ ${workspaceFolder}). Để trống để tự tìm trong workspace hoặc thư mục G/."
+          "description": "Đường dẫn tùy chọn tới tools/glsp/__main__.py (hỗ trợ ${workspaceFolder}). Để trống để tự tìm trong workspace hoặc thư mục G/."
         },
         "glsp.freestanding": {
           "type": "boolean",

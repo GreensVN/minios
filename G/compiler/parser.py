@@ -8,11 +8,13 @@ from .lexer import Token
 
 
 class ParseError(Exception):
-    def __init__(self, msg, line, col):
+    def __init__(self, msg, line, col, code=None, end_col=0):
         super().__init__(msg)
         self.msg = msg
         self.line = line
         self.col = col
+        self.code = code
+        self.end_col = end_col
 
 
 BIN_PREC = {
@@ -110,20 +112,23 @@ class Parser:
                 break
             # Thuộc tính '@name'/'@name(arg)' đứng trước khai báo (fn/struct/global).
             attrs = self.parse_attrs()
-            if self.is_kw("import"):
+            is_pub = bool(self.accept("kw", "pub"))
+            if is_pub and (self.is_kw("import") or self.is_kw("extern")
+                           or self.is_kw("impl") or self.check("id", "static_assert")):
+                self.error("'pub' chỉ dùng cho khai báo fn/struct/enum/trait/let/const")
+
+            if self.is_kw("import") or (
+                self.is_kw("extern") and self.at(1).kind == "kw"
+                and self.at(1).value == "import"
+            ):
                 if attrs:
                     self.error("'import' không nhận thuộc tính @")
-                itok = self.advance()
-                # Lưu kèm DÒNG/CỘT: lỗi "không tìm thấy module" trước đây luôn
-                # trỏ về dòng 1, tức chỉ vào một import khác khi file có nhiều
-                # import.
+                is_ext_imp = bool(self.accept("kw", "extern"))
+                itok = self.advance()   # 'import'
                 if self.check("str"):
                     iname = self.advance().value
                 else:
                     iname = self.expect("id").value
-                    # 'import mod/a' — đường dẫn có '/' phải đặt trong ngoặc kép;
-                    # nếu không, lexer thấy '/' là phép chia và báo "cần khai báo
-                    # cấp cao", chẳng gợi ý gì cho người dùng.
                     if self.is_op("/"):
                         parts = [iname]
                         while self.accept("op", "/"):
@@ -132,35 +137,59 @@ class Parser:
                         self.error(
                             f"đường dẫn module có '/' phải đặt trong ngoặc kép: "
                             f'import "{guess}.g"', show_token=False)
-                prog.imports.append((iname, itok.line, itok.col))
+                if is_ext_imp:
+                    prog.imports.append((iname, itok.line, itok.col, True))
+                else:
+                    prog.imports.append((iname, itok.line, itok.col))
                 self.skip_semis()
             elif self.is_kw("fn") or self.is_kw("comptime"):
-                prog.items.append(self._with_attrs(self.parse_fn(), attrs))
+                item = self._with_attrs(self.parse_fn(), attrs)
+                item.is_pub = is_pub
+                prog.items.append(item)
             elif self.is_kw("extern"):
-                # 'extern fn ...' (hàm libc) | 'extern let/const ...' (ký hiệu
-                # linker/assembly — vd 'extern let _kernel_end: u8').
                 if self.at(1).kind == "kw" and self.at(1).value in ("let", "const"):
                     prog.items.append(self._with_attrs(self.parse_global(), attrs))
                 else:
                     prog.items.append(self._with_attrs(self.parse_fn(), attrs))
             elif self.is_kw("struct"):
-                prog.items.append(self._with_attrs(self.parse_struct(), attrs))
+                item = self._with_attrs(self.parse_struct(), attrs)
+                item.is_pub = is_pub
+                prog.items.append(item)
             elif self.is_kw("enum"):
                 if attrs:
                     self.error("'enum' không nhận thuộc tính @")
-                prog.items.append(self.parse_enum())
+                item = self.parse_enum()
+                item.is_pub = is_pub
+                prog.items.append(item)
             elif self.is_kw("trait"):
                 if attrs:
                     self.error("'trait' không nhận thuộc tính @")
-                prog.items.append(self.parse_trait())
+                item = self.parse_trait()
+                item.is_pub = is_pub
+                prog.items.append(item)
             elif self.is_kw("impl"):
                 if attrs:
                     self.error("'impl' không nhận thuộc tính @ (đặt @ trên method)")
                 prog.items.append(self.parse_impl())
             elif self.is_kw("let") or self.is_kw("const"):
-                prog.items.append(self._with_attrs(self.parse_global(), attrs))
+                item = self._with_attrs(self.parse_global(), attrs)
+                item.is_pub = is_pub
+                prog.items.append(item)
+            elif self.check("id", "static_assert"):
+                if attrs:
+                    self.error("'static_assert' không nhận thuộc tính @")
+                stok = self.advance()
+                self.expect("op", "(")
+                sargs = []
+                while not self.is_op(")"):
+                    sargs.append(self.parse_expr())
+                    if not self.accept("op", ","):
+                        break
+                self.expect("op", ")")
+                prog.items.append(A.StaticAssert(sargs, stok.line, stok.col))
+                self.skip_semis()
             else:
-                self.error("cần khai báo cấp cao (fn/struct/enum/impl/let/const/import)")
+                self.error("cần khai báo cấp cao (fn/struct/enum/impl/let/const/import/static_assert)")
         return prog
 
     def parse_attrs(self):
@@ -290,19 +319,45 @@ class Parser:
         t = self.cur()
         self.expect("kw", "enum")
         name = self.expect("id").value
+        type_params = []
+        if self.is_op("<"):
+            self.advance()
+            while not self.is_op(">"):
+                type_params.append(self.expect("id").value)
+                if not self.accept("op", ","):
+                    break
+            self.expect("op", ">")
+            if not type_params:
+                self.error(f"'enum {name}<>' cần ít nhất một tham số kiểu",
+                           show_token=False)
         self.expect("op", "{")
         variants = []
+        payloads = {}
         self.skip_semis()
         while not self.is_op("}"):
             vname = self.expect("id").value
+            if self.accept("op", "("):
+                ptypes = []
+                if not self.is_op(")"):
+                    ptypes.append(self.parse_type())
+                    while self.accept("op", ","):
+                        if self.is_op(")"):
+                            break
+                        ptypes.append(self.parse_type())
+                self.expect("op", ")")
+                if not ptypes:
+                    self.error(f"biến thể '{vname}' có '()' rỗng — bỏ '()' nếu không có payload")
+                payloads[vname] = ptypes
             val = None
             if self.accept("op", "="):
+                if vname in payloads:
+                    self.error(f"biến thể có payload '{vname}' không thể gán giá trị tường minh '= ...'")
                 val = self.parse_expr()
             variants.append((vname, val))
             self.accept("op", ",")
             self.skip_semis()
         self.expect("op", "}")
-        return A.EnumDef(name, variants, **self.pos_of(t))
+        return A.EnumDef(name, variants, payloads=payloads, type_params=type_params, **self.pos_of(t))
 
     def parse_trait(self) -> A.TraitDef:
         """'trait Eq { fn eq(self, o: Self) -> bool }' — chỉ CHỮ KÝ, không thân."""
@@ -434,8 +489,9 @@ class Parser:
         elem_ptr = 0
         while self.accept("op", "*"):
             elem_ptr += 1
-        # Kiểu con trỏ hàm: 'fn(P1, P2, ...) -> R' (R tuỳ chọn; mặc định void).
-        if self.is_kw("fn"):
+        # Kiểu con trỏ hàm 'fn(P...) -> R' hoặc kiểu closure stack 'Fn(P...) -> R'.
+        if self.is_kw("fn") or (self.check("id", "Fn") and self.at(1).value == "("):
+            is_clo = not self.is_kw("fn")
             self.advance()
             self.expect("op", "(")
             fparams = []
@@ -445,7 +501,8 @@ class Parser:
                     break
             self.expect("op", ")")
             fret = self.parse_type() if self.accept("op", "->") else None
-            ty = A.Type("fn", ptr=ptr, elem_ptr=elem_ptr, is_fn=True,
+            ty = A.Type("Fn" if is_clo else "fn", ptr=ptr, elem_ptr=elem_ptr,
+                        is_fn=True, is_closure=is_clo,
                         fn_params=fparams, fn_ret=fret, **self.pos_of(t))
         else:
             # 'slice<T>' / 'mut slice<T>' — con trỏ béo (ptr + len). Giữ '[]T'
@@ -730,6 +787,30 @@ class Parser:
         # và tái dùng toàn bộ kiểm kiểu/sinh mã đã có của '?:'.
         return A.Ternary(cond, then, els, t.line, t.col)
 
+    def parse_lambda(self) -> A.Lambda:
+        t = self.cur()
+        params = []
+        if self.accept("op", "||"):
+            pass
+        else:
+            self.expect("op", "|")
+            while not self.is_op("|"):
+                mut = bool(self.accept("kw", "mut"))
+                pn = self.expect("id")
+                pt = self.parse_type() if self.accept("op", ":") else None
+                params.append(A.Param(pn.value, pt, mutable=mut))
+                if not self.accept("op", ","):
+                    break
+            self.expect("op", "|")
+        ret = self.parse_type() if self.accept("op", "->") else None
+        if self.is_op("{"):
+            body = self.parse_block()
+            return A.Lambda(params, ret, body, is_expr_body=False,
+                            expr_body=None, line=t.line, col=t.col)
+        expr = self.parse_expr()
+        return A.Lambda(params, ret, [], is_expr_body=True,
+                        expr_body=expr, line=t.line, col=t.col)
+
     def parse_match_expr(self) -> A.MatchExpr:
         """'let v = match x { p => val, ... }' — mỗi nhánh cho một GIÁ TRỊ."""
         t = self.cur()
@@ -910,7 +991,7 @@ class Parser:
             elif self.accept("op", "."):
                 fld = self.expect("id").value
                 e = A.FieldAccess(e, fld, t.line, t.col)
-            elif (self.is_op("<") and isinstance(e, A.Ident)
+            elif (self.is_op("<") and isinstance(e, (A.Ident, A.FieldAccess))
                   and self._looks_like_call_type_args()):
                 # 'f<int>(x)' — đối số kiểu TƯỜNG MINH tại nơi gọi. Chỉ nhận khi
                 # sau '>' là '(' , nếu không 'a < b' sẽ bị hiểu nhầm.
@@ -959,6 +1040,8 @@ class Parser:
             return self.parse_if_expr()
         if self.is_kw("match"):
             return self.parse_match_expr()
+        if self.is_op("||") or self.is_op("|"):
+            return self.parse_lambda()
         if t.kind == "int":
             self.advance(); return A.IntLit(t.value, t.line, t.col)
         if t.kind == "float":
@@ -1025,6 +1108,22 @@ class Parser:
             self.advance()
             # 'Pair<int, str>{ a: 1, b: "x" }' — struct literal GENERIC. Chỉ
             # nhận khi sau '>' là '{' (nếu không 'a < b' bị nuốt nhầm).
+            # 'Option<i32>::Some(42)' / 'Option<i32>::None' — đường dẫn kiểu generic
+            if self.is_op("<") and self._looks_like_generic_path():
+                self.advance()
+                targs = []
+                while not self.is_op(">"):
+                    targs.append(self.parse_type())
+                    if not self.accept("op", ","):
+                        break
+                self.expect("op", ">")
+                self.expect("op", "::")
+                fld = self.expect("id").value
+                fa = A.FieldAccess(A.Ident(t.value, line=t.line, col=t.col),
+                                   fld, t.line, t.col)
+                fa.via_path = True
+                fa.base_type_args = targs
+                return fa
             if (not self.no_struct_lit and self.is_op("<")
                     and self._looks_like_generic_lit()):
                 self.advance()
@@ -1042,6 +1141,26 @@ class Parser:
                 return self.parse_struct_lit(t.value, t)
             return A.Ident(t.value, line=t.line, col=t.col)
         self.error("cần biểu thức")
+
+    def _looks_like_generic_path(self):
+        """'Name<...>::' — đường dẫn kiểu generic (yêu cầu '::' ngay sau '>')."""
+        i = 1
+        depth = 0
+        while i < 32:
+            tk = self.at(i)
+            if tk.kind == "eof":
+                return False
+            if tk.kind == "op" and tk.value == "<":
+                depth += 1
+            elif tk.kind == "op" and tk.value == ">":
+                if depth == 0:
+                    nxt = self.at(i + 1)
+                    return nxt.kind == "op" and nxt.value == "::"
+                depth -= 1
+            elif tk.kind == "op" and tk.value in (";", "{", "}", "="):
+                return False
+            i += 1
+        return False
 
     def _looks_like_generic_lit(self):
         """'Name<...>{' — struct literal generic (yêu cầu '{' ngay sau '>')."""

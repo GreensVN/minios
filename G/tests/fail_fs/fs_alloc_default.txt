@@ -1,1 +1,1 @@
-lỗi kiểu/ngữ nghĩa: 'alloc' không dùng được ở chế độ '--freestanding'
+lỗi kiểu/ngữ nghĩa: 'alloc' không dùng được ở chế độ '--freestanding' (cấp phát mặc định dùng heap — dùng 'alloc_in(a, T, n)' với một allocator tự cấp (vd arena_allocator), mà kernel/firmware không có libc)

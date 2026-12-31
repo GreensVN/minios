@@ -8,7 +8,8 @@ const { LanguageClient, TransportKind } = require("vscode-languageclient/node");
 let client = null;
 
 /**
- * Tìm đường dẫn tuyệt đối tới `tools/glsp.py`.
+ * Tìm đường dẫn tuyệt đối tới điểm vào Language Server `tools/glsp/__main__.py`
+ * (hỗ trợ fallback về `tools/glsp.py` cho bản cũ).
  * Ưu tiên: cấu hình `glsp.serverPath` -> thư mục workspace -> vị trí tương đối từ extension.
  */
 function resolveServerPath(config) {
@@ -26,6 +27,8 @@ function resolveServerPath(config) {
   for (const folder of workspaceFolders) {
     const wsRoot = folder.uri.fsPath;
     const candidates = [
+      path.join(wsRoot, "tools", "glsp", "__main__.py"),
+      path.join(wsRoot, "G", "tools", "glsp", "__main__.py"),
       path.join(wsRoot, "tools", "glsp.py"),
       path.join(wsRoot, "G", "tools", "glsp.py"),
     ];
@@ -36,7 +39,7 @@ function resolveServerPath(config) {
     }
   }
 
-  return path.resolve(__dirname, "..", "..", "tools", "glsp.py");
+  return path.resolve(__dirname, "..", "..", "tools", "glsp", "__main__.py");
 }
 
 function buildServerArgs(serverPath, config) {

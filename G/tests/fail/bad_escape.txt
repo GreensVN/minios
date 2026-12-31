@@ -1,1 +1,1 @@
-lỗi từ vựng: escape không hợp lệ: '\q'
+lỗi từ vựng: escape không hợp lệ: '\q' — escape hợp lệ: \n \t \r \0 \a \b \f \v \e \\ \" \' \xNN \u{XXXX} (muốn một dấu '\' theo nghĩa đen thì viết '\\')

@@ -217,6 +217,7 @@ class Func:
     ret: object = None                             # GType
     blocks: list = field(default_factory=list)     # [Block]
     is_extern: bool = False
+    is_pub: bool = False
     attrs: list = field(default_factory=list)
     src_file: Optional[str] = None
 
@@ -240,7 +241,9 @@ class Global:
     init: object = None        # Value | list[Value] | None
     is_const: bool = False
     is_extern: bool = False
+    is_pub: bool = False
     mutable: bool = True
+    attrs: list = field(default_factory=list)
 
     def __str__(self):
         q = "const" if self.is_const else "global"
@@ -271,10 +274,22 @@ class StructLayout:
 class EnumLayout:
     name: str
     variants: list = field(default_factory=list)   # [(tên, giá trị int)]
+    payloads: dict = field(default_factory=dict)   # {tên_biến_thể: [GType, ...]}
+
+    @property
+    def is_tagged(self) -> bool:
+        return any(bool(ts) for ts in self.payloads.values())
 
     def __str__(self):
-        vs = ", ".join(f"{n} = {v}" for n, v in self.variants)
-        return f"enum %{self.name} {{ {vs} }}"
+        parts = []
+        for n, v in self.variants:
+            pts = self.payloads.get(n)
+            if pts:
+                ps = ", ".join(str(t) for t in pts)
+                parts.append(f"{n}({ps}) = {v}")
+            else:
+                parts.append(f"{n} = {v}")
+        return f"enum %{self.name} {{ {', '.join(parts)} }}"
 
 
 @dataclass

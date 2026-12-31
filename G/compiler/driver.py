@@ -16,7 +16,7 @@ from .checker import Checker, CheckError, CheckErrors
 from . import ast_nodes as A
 from .diag import Diagnostic, Span, render_text as _render_diag_text
 
-VERSION = "0.30.0"
+VERSION = "0.36.0"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -65,13 +65,19 @@ def render_diag(filename, source, line, col, msg, phase, kind="lỗi", diag=None
 def resolve_import(imp, current_file, sources):
     cur_dir = os.path.dirname(os.path.abspath(current_file))
     candidates = []
-    if imp.endswith(".g") or "/" in imp:
+    if imp.endswith(".g"):
         candidates.append(os.path.join(cur_dir, imp))
+        candidates.append(os.path.join(LIB_DIR, imp))
+    elif "/" in imp:
+        candidates.append(os.path.join(cur_dir, imp))
+        candidates.append(os.path.join(cur_dir, imp + ".g"))
+        candidates.append(os.path.join(LIB_DIR, imp))
+        candidates.append(os.path.join(LIB_DIR, imp + ".g"))
     else:
         candidates.append(os.path.join(cur_dir, imp + ".g"))
         candidates.append(os.path.join(LIB_DIR, imp + ".g"))
     for c in candidates:
-        if os.path.exists(c):
+        if os.path.isfile(c):
             return c
     return None
 
@@ -93,33 +99,120 @@ def parse_file(path, sources):
     return prog, tokens
 
 
-def load_program(path, sources, visited):
+def _has_export_attr(item):
+    return any(getattr(a, "name", "") == "export"
+               for a in (getattr(item, "attrs", None) or []))
+
+
+def _extract_module_interface(prog, ap):
+    """Trích xuất giao diện công khai (pub / @export) của một module .g cho
+    biên dịch tách file (extern import hoặc biên dịch đa tệp)."""
+    import copy as _c
+    out = []
+    for it in prog.items:
+        is_pub = bool(getattr(it, "is_pub", False))
+        is_exp = _has_export_attr(it)
+        if not (is_pub or is_exp):
+            continue
+        if isinstance(it, A.Function):
+            if it.type_params:
+                fn_copy = _c.deepcopy(it)
+                fn_copy.src_file = ap
+                out.append(fn_copy)
+            else:
+                decl = A.Function(
+                    name=it.name,
+                    params=_c.deepcopy(it.params),
+                    ret=_c.deepcopy(it.ret),
+                    body=None,
+                    type_params=[],
+                    type_bounds={},
+                    is_comptime=False,
+                    is_extern=True,
+                    is_pub=False if is_exp else is_pub,
+                    recv=it.recv,
+                    attrs=[_c.deepcopy(a) for a in (it.attrs or [])
+                           if getattr(a, "name", "") != "export"],
+                    line=it.line,
+                    col=it.col,
+                )
+                decl.src_file = ap
+                out.append(decl)
+        elif isinstance(it, A.GlobalVar):
+            if it.is_const:
+                gc_copy = _c.deepcopy(it)
+                gc_copy.src_file = ap
+                out.append(gc_copy)
+            else:
+                gdecl = A.GlobalVar(
+                    name=it.name,
+                    type=_c.deepcopy(it.type),
+                    value=None,
+                    mutable=it.mutable,
+                    is_const=False,
+                    is_extern=True,
+                    is_pub=False if is_exp else is_pub,
+                    attrs=[_c.deepcopy(a) for a in (it.attrs or [])
+                           if getattr(a, "name", "") != "export"],
+                    line=it.line,
+                    col=it.col,
+                )
+                gdecl.src_file = ap
+                out.append(gdecl)
+        elif isinstance(it, (A.StructDef, A.EnumDef, A.TraitDef)):
+            t_copy = _c.deepcopy(it)
+            t_copy.src_file = ap
+            out.append(t_copy)
+    return out
+
+
+def load_program(path, sources, visited, separate_units=None, interface_only=False):
     ap = os.path.abspath(path)
-    if ap in visited:
+    key = (ap, bool(interface_only))
+    if key in visited:
         return []
-    visited.add(ap)
+    if interface_only and (ap, False) in visited:
+        return []
+    visited.add(key)
     prog, _ = parse_file(path, sources)
     items = []
     for imp in prog.imports:
-        # (tên, dòng, cột) — dạng chuỗi trần vẫn được chấp nhận để tương thích.
-        imp, iline, icol = imp if isinstance(imp, tuple) else (imp, 1, 1)
-        ipath = resolve_import(imp, path, sources)
+        if isinstance(imp, tuple):
+            if len(imp) >= 4:
+                imp_name, iline, icol, is_ext_imp = imp[0], imp[1], imp[2], bool(imp[3])
+            else:
+                imp_name, iline, icol, is_ext_imp = imp[0], imp[1], imp[2], False
+        else:
+            imp_name, iline, icol, is_ext_imp = imp, 1, 1, False
+        ipath = resolve_import(imp_name, path, sources)
         if ipath is None:
             raise GError(path, sources[ap][1], iline, icol,
-                         f"không tìm thấy module để import: '{imp}'", "module")
-        items.extend(load_program(ipath, sources, visited))
-    # Gắn file nguồn vào từng khai báo để chẩn đoán đa module đúng file/dòng.
-    for it in prog.items:
-        try:
-            it.src_file = ap
-        except Exception:
-            pass
-    items.extend(prog.items)
+                         f"không tìm thấy module để import: '{imp_name}'", "module")
+        iap = os.path.abspath(ipath)
+        want_iface = (
+            is_ext_imp
+            or interface_only
+            or (separate_units is not None and iap in separate_units)
+        )
+        items.extend(load_program(
+            ipath, sources, visited,
+            separate_units=separate_units,
+            interface_only=want_iface,
+        ))
+    if interface_only:
+        items.extend(_extract_module_interface(prog, ap))
+    else:
+        for it in prog.items:
+            try:
+                it.src_file = ap
+            except Exception:
+                pass
+        items.extend(prog.items)
     return items
 
 
-def build_program(main_path, sources):
-    items = load_program(main_path, sources, set())
+def build_program(main_path, sources, separate_units=None):
+    items = load_program(main_path, sources, set(), separate_units=separate_units)
     return A.Program(items=items, imports=[])
 
 
@@ -175,11 +268,11 @@ def _emit_warnings(ck, sources, main_path, main_ap, main_src,
     return False
 
 
-def _run_checker(main_path, freestanding=False, target=None):
+def _run_checker(main_path, freestanding=False, target=None, separate_units=None):
     """Chạy parse -> gộp module -> Checker (chưa in cảnh báo)."""
     sources = {}
     main_ap = os.path.abspath(main_path)
-    prog = build_program(main_path, sources)
+    prog = build_program(main_path, sources, separate_units=separate_units)
     main_src = sources[main_ap][1]
 
     def _to_gerror(e):
@@ -237,21 +330,21 @@ def collect_diagnostics(main_path, freestanding=False, target=None,
 
 
 def check_program(main_path, freestanding=False, no_warnings=False,
-                  warnings_as_errors=False, target=None):
+                  warnings_as_errors=False, target=None, separate_units=None):
     """Chạy toàn bộ kiểm tra: Checker -> hạ G-IR -> memcheck CFG -> cảnh báo."""
     mod, prog = build_ir(
-        main_path, freestanding=freestanding, target=target, optimize=False,
+        main_path, freestanding=freestanding, target=target, separate_units=separate_units, optimize=False,
         no_warnings=no_warnings, warnings_as_errors=warnings_as_errors)
     return prog, mod
 
 
 def build_ir(main_path, freestanding=False, target=None, optimize=False,
-             no_warnings=False, warnings_as_errors=False):
+             no_warnings=False, warnings_as_errors=False, separate_units=None):
     """Chạy frontend -> hạ G-IR -> phân tích an toàn bộ nhớ CFG -> cảnh báo."""
     from .irgen import IRGen, IRGenError
     from . import memcheck
     prog, ck, sources, main_ap, main_src = _run_checker(
-        main_path, freestanding=freestanding, target=target)
+        main_path, freestanding=freestanding, target=target, separate_units=separate_units)
     try:
         mod = IRGen(prog, module_name=os.path.basename(main_path),
                     enum_values=ck.enums, target=ck.target).generate()
@@ -525,7 +618,7 @@ def link_flags(args, prog=None):
     return [f"-L{d}" for d in dirs] + [f"-l{l}" for l in libs]
 
 
-def _cc_common_flags(args):
+def _cc_common_flags(args, cc=None):
     """Cờ cc dùng chung cho mọi chế độ biên dịch native (exe/obj/asm)."""
     flags = [f"-O{args.O}", "-I", RUNTIME_DIR, "-std=gnu11", "-w"]
     if args.no_checks:
@@ -536,14 +629,21 @@ def _cc_common_flags(args):
         # freestanding (memcpy/memset tự cài, panic = dừng CPU).
         flags += ["-ffreestanding", "-fno-stack-protector", "-fno-pic",
                   "-DG_FREESTANDING"]
-    # Cross-compile: chỉ thêm '--target=' khi target KHÁC máy hiện tại (gcc bản
-    # thường không hiểu cờ này; clang thì có). Người dùng vẫn có thể chỉ định
-    # trình biên dịch chéo qua '--cc'.
+    # Cross-compile: trên máy x86_64 dùng gcc bản thường, target x86_32 dùng
+    # '-m32' (gcc hiểu trực tiếp, còn '--target=' chỉ clang hỗ trợ).
     tgt = getattr(args, "_target", None)
     if tgt is not None:
         from . import target as _t
-        if tgt.name != _t.default_target().name and tgt.triple:
-            flags.append(f"--target={tgt.triple}")
+        host = _t.default_target()
+        if tgt.name != host.name:
+            cc_base = os.path.basename(cc or "").lower()
+            is_clang = "clang" in cc_base
+            if tgt.arch == "x86_32" and host.arch == "x86_64" and not is_clang:
+                if not (tgt.triple and tgt.triple in cc_base):
+                    flags.append("-m32")
+            elif tgt.triple:
+                if is_clang or not (tgt.triple in cc_base):
+                    flags.append(f"--target={tgt.triple}")
     return flags
 
 
@@ -580,7 +680,7 @@ def build_native(args, extra, result):
         c_path = tf.name
         keep = False
 
-    cmd = [cc, c_path, "-o", out_path] + _cc_common_flags(args)
+    cmd = [cc, c_path, "-o", out_path] + _cc_common_flags(args, cc=cc)
     if mode == "obj":
         cmd.append("-c")
     elif mode == "asm":
@@ -642,12 +742,140 @@ def build_native(args, extra, result):
         return rc
     return 0
 
+def _split_extra_flags(extra):
+    """Tách cờ dành cho bước biên dịch (.c -> .o) khỏi cờ chỉ dùng lúc liên kết
+    (-T linker.ld, -Wl,..., -e entry, -nostartfiles, ...)."""
+    compile_flags = []
+    link_only = []
+    i = 0
+    while i < len(extra):
+        tok = extra[i]
+        if tok in ("-T", "-e", "-Map", "--entry") and i + 1 < len(extra):
+            link_only.extend([tok, extra[i + 1]])
+            i += 2
+            continue
+        if (tok.startswith("-T") or tok.startswith("-Wl,")
+                or tok in ("-nostartfiles", "-nodefaultlibs", "-static",
+                           "-shared", "-r", "-pie", "-no-pie")
+                or tok.endswith((".o", ".a", ".ld", ".so"))):
+            link_only.append(tok)
+        else:
+            compile_flags.append(tok)
+        i += 1
+    return compile_flags, link_only
+
+
+def build_native_multi(args, extra, g_results, other_inputs):
+    """Biên dịch từng file .g thành .o rồi liên kết chung (hỗ trợ đa tệp
+    freestanding/kernel kèm file .s/.o/.c và linker script)."""
+    mode = "obj" if args.compile_obj else ("asm" if args.emit_asm else "exe")
+    if mode in ("obj", "asm") and args.output:
+        print("gc: \033[1;31mlỗi:\033[0m không thể dùng '-o' với '-c'/'-S' khi có nhiều file nguồn",
+              file=sys.stderr)
+        return 1
+    if mode == "exe" and not args.freestanding:
+        if not any(r["has_main"] for r in g_results):
+            print("gc: \033[1;31mlỗi:\033[0m không tìm thấy hàm 'main' trong các file nguồn "
+                  "(hoặc dùng '-c' / '--freestanding')", file=sys.stderr)
+            return 1
+
+    cc = find_cc(args.cc)
+    common = _cc_common_flags(args, cc=cc)
+    compile_extra, link_only = _split_extra_flags(extra)
+
+    temp_files = []
+    obj_paths = []
+    try:
+        for item in g_results:
+            src_path = item["path"]
+            base = os.path.splitext(os.path.basename(src_path))[0]
+            out_dir = os.path.dirname(os.path.abspath(src_path)) or "."
+            if args.keep_c:
+                c_path = os.path.join(out_dir, base + ".c")
+                with open(c_path, "w") as f:
+                    f.write(item["c"])
+            else:
+                tf = tempfile.NamedTemporaryFile("w", suffix=".c", delete=False)
+                tf.write(item["c"])
+                tf.close()
+                c_path = tf.name
+                temp_files.append(c_path)
+
+            if mode == "asm":
+                s_path = os.path.join(out_dir, base + ".s")
+                cmd = [cc, c_path, "-o", s_path] + common + ["-S"] + compile_extra
+                proc = subprocess.run(cmd, capture_output=True, text=True)
+                if proc.returncode != 0:
+                    print(f"gc: lỗi biên dịch {src_path}:\n{proc.stderr}", file=sys.stderr)
+                    return 1
+                print(f"gc: \033[32mđã xuất assembly\033[0m -> {s_path}")
+                continue
+
+            if mode == "obj":
+                o_path = os.path.join(out_dir, base + ".o")
+            else:
+                tf_o = tempfile.NamedTemporaryFile(suffix=".o", delete=False)
+                tf_o.close()
+                o_path = tf_o.name
+                temp_files.append(o_path)
+
+            cmd = [cc, c_path, "-o", o_path] + common + ["-c"] + compile_extra
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            if proc.returncode != 0:
+                print(f"gc: lỗi biên dịch {src_path}:\n{proc.stderr}", file=sys.stderr)
+                return 1
+            obj_paths.append(o_path)
+            if mode == "obj":
+                print(f"gc: \033[32mđã tạo đối tượng\033[0m -> {o_path}")
+
+        if mode in ("obj", "asm"):
+            return 0
+
+        first = g_results[0]["path"]
+        base = os.path.splitext(os.path.basename(first))[0]
+        out_dir = os.path.dirname(os.path.abspath(first)) or "."
+        out_path = args.output or os.path.join(out_dir, base)
+
+        cmd = [cc] + obj_paths + list(other_inputs) + ["-o", out_path] + common + compile_extra + link_only
+        cmd += (["-nostdlib"] if args.freestanding else ["-lm", "-ldl"])
+        seen_flags = set()
+        for item in g_results:
+            for fl in link_flags(args, item.get("prog")):
+                if fl not in seen_flags:
+                    seen_flags.add(fl)
+                    cmd.append(fl)
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            print("gc: lỗi liên kết đa tệp:", file=sys.stderr)
+            print(proc.stderr, file=sys.stderr)
+            return 1
+    finally:
+        for p in temp_files:
+            if os.path.exists(p):
+                os.unlink(p)
+
+    print(f"gc: \033[32mđã biên dịch\033[0m -> {out_path}")
+    if args.run and not args.freestanding:
+        print(f"gc: chạy {out_path}\n" + "-" * 44)
+        sys.stdout.flush()
+        rc = subprocess.run([out_path]).returncode
+        print("-" * 44 + f"\ngc: chương trình kết thúc với mã {rc}")
+        return rc
+    return 0
+
+
 
 def main(argv):
+    if (argv and argv[0] in ("init", "build", "run", "check", "test")
+            and not os.path.isfile(argv[0])):
+        from . import project as _proj
+        return _proj.run_subcommand(argv[0], argv[1:])
     import argparse
     ap = argparse.ArgumentParser(prog="gc", description="Trình biên dịch ngôn ngữ G")
-    # nargs="?" để '--list-targets' / '--version' dùng được mà không cần file.
-    ap.add_argument("input", nargs="?", help="file nguồn .g")
+    # nargs="*" hỗ trợ 0 file ('--list-targets'/'--version'), 1 file, hoặc
+    # nhiều file (.g và tuỳ chọn .o/.s/.c) để biên dịch và liên kết cùng nhau.
+    ap.add_argument("inputs", nargs="*",
+                    help="file nguồn .g (một hoặc nhiều file; có thể kèm .o/.s/.c khi liên kết)")
     ap.add_argument("-o", "--output", help="tên file thực thi đầu ra")
     ap.add_argument("--emit-c", action="store_true", help="xuất mã C, không biên dịch")
     ap.add_argument("--keep-c", action="store_true", help="giữ lại file .c trung gian")
@@ -701,15 +929,27 @@ def main(argv):
     ap.add_argument("--debug", action="store_true",
                     help="in traceback đầy đủ khi gặp lỗi nội bộ")
     ap.add_argument("--version", action="version", version=f"gc (ngôn ngữ G) {VERSION}")
-    args, extra = ap.parse_known_args(argv)
+    # Tách cờ '-Wl,...' trước khi argparse chạy (nếu không argparse sẽ tách
+    # '-Wl,...' thành '-W' + '-l ...' làm hỏng cờ truyền cho linker).
+    wl_flags = [a for a in argv if a.startswith("-Wl,")]
+    argv_clean = [a for a in argv if not a.startswith("-Wl,")]
+    args, extra = ap.parse_known_args(argv_clean)
+    extra = extra + wl_flags
 
     if args.list_targets:
         return list_targets()
 
-    if not args.input:
+    if not args.inputs:
         ap.print_usage(sys.stderr)
         print("gc: thiếu file nguồn .g", file=sys.stderr)
         return 1
+
+    g_inputs = [p for p in args.inputs if p.endswith(".g")]
+    other_inputs = [p for p in args.inputs if not p.endswith(".g")]
+    if not g_inputs:
+        g_inputs = list(args.inputs)
+        other_inputs = []
+    args.input = g_inputs[0]
 
     # Phân giải target một lần rồi truyền xuống checker/backend.
     from . import target as _t
@@ -720,9 +960,10 @@ def main(argv):
               f"{', '.join(_t.available())}", file=sys.stderr)
         return 1
 
-    if not os.path.exists(args.input):
-        print(f"gc: không tìm thấy file: {args.input}", file=sys.stderr)
-        return 1
+    for p in args.inputs:
+        if not os.path.exists(p):
+            print(f"gc: không tìm thấy file: {p}", file=sys.stderr)
+            return 1
     if args.O not in ("0", "1", "2", "3", "s", "g", "z", "fast"):
         print(f"gc: mức tối ưu không hợp lệ: -O{args.O} (dùng 0,1,2,3,s,g)",
               file=sys.stderr)
@@ -766,13 +1007,48 @@ def main(argv):
             print(json.dumps(payload, ensure_ascii=False, indent=2))
             return 1 if has_err else 0
         if args.check:
-            check_program(args.input, args.freestanding, args.no_warnings,
-                          args.warnings_as_errors, tgt)
-            print(f"gc: \033[32mOK\033[0m — không phát hiện lỗi kiểu trong {args.input}")
+            sep = {os.path.abspath(x) for x in g_inputs} if len(g_inputs) > 1 else None
+            for p in g_inputs:
+                check_program(p, args.freestanding, args.no_warnings,
+                              args.warnings_as_errors, tgt, separate_units=sep)
+                print(f"gc: \033[32mOK\033[0m — không phát hiện lỗi kiểu trong {p}")
             return 0
 
         # Mọi backend sinh mã đều đi qua G-IR: frontend -> IRGen -> verify -> emit.
         from . import irverify
+        multi_mode = len(g_inputs) > 1 or bool(other_inputs)
+        if multi_mode:
+            if args.emit_c:
+                print("gc: \033[1;31mlỗi:\033[0m '--emit-c' chỉ hỗ trợ một file .g mỗi lần",
+                      file=sys.stderr)
+                return 1
+            if args.backend == "llvm":
+                print("gc: \033[1;31mlỗi:\033[0m biên dịch đa tệp hiện hỗ trợ backend C (mặc định)",
+                      file=sys.stderr)
+                return 1
+            g_results = []
+            sep = {os.path.abspath(x) for x in g_inputs} if len(g_inputs) > 1 else None
+            for p in g_inputs:
+                mod, prog = build_ir(
+                    p, args.freestanding, tgt, args.opt_ir,
+                    no_warnings=args.no_warnings,
+                    warnings_as_errors=args.warnings_as_errors,
+                    separate_units=sep)
+                errs = irverify.verify(mod)
+                if errs:
+                    print(f"gc: \033[1;31mIR không hợp lệ ({p}):\033[0m {errs[0]}",
+                          file=sys.stderr)
+                    return 1
+                try:
+                    code = _B.get(args.backend).emit(mod)
+                except _B.BackendError as e:
+                    print(f"gc: \033[1;31mlỗi backend {args.backend} ({p}):\033[0m {e}",
+                          file=sys.stderr)
+                    return 1
+                g_results.append({"path": p, "c": code, "has_main": has_main(prog), "prog": prog})
+            args._target = tgt
+            return build_native_multi(args, extra, g_results, other_inputs)
+
         mod, prog = build_ir(
             args.input, args.freestanding, tgt, args.opt_ir,
             no_warnings=args.no_warnings,

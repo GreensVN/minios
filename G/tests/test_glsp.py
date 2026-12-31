@@ -1,4 +1,4 @@
-"""Kiểm thử LSP server (`tools/glsp.py`): JSON-RPC framing,
+"""Kiểm thử LSP server (`tools/glsp/`): JSON-RPC framing,
 publishDiagnostics, quickfix codeAction, hover (GType), definition (nội tệp &
 xuyên tệp import), completion (biến/hàm/field/method/enum), documentSymbol,
 references/rename, signatureHelp, formatting, didChange/didClose và subprocess stdio."""
@@ -961,7 +961,7 @@ class TestGLSP(unittest.TestCase):
             self.assertEqual(decoded[(15, "println")], ("function", {"defaultLibrary"}))
 
     def test_subprocess_stdio_end_to_end(self):
-        glsp_py = os.path.join(ROOT, "tools", "glsp.py")
+        glsp_py = os.path.join(ROOT, "tools", "glsp", "__main__.py")
         with tempfile.TemporaryDirectory() as td:
             uri = glsp.path_to_uri(os.path.join(td, "e2e.g"))
             payload = b"".join(_encode(m) for m in [

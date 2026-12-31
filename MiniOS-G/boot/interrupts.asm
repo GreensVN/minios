@@ -154,7 +154,7 @@ syscall_int:
 ; void switch_context(cpu_context_t *old, cpu_context_t *new)
 ;   cpu_context_t { u32 esp; }  – we only need to save the kernel ESP: all
 ;   callee-saved registers and the return address live on the stack.
-global switch_context
+global switch_context                   ; @gbind: fn(old: *u8, new_ctx: *u8)
 switch_context:
     mov eax, [esp + 4]                  ; old
     mov edx, [esp + 8]                  ; new
@@ -176,7 +176,7 @@ switch_context:
     ret
 
 ; ------------------------------------------------------------ atomics -------
-global atomic_increment                 ; u32 atomic_increment(u32 *p)
+global atomic_increment                 ; @gbind: fn(p: *u32) -> u32
 atomic_increment:
     mov edx, [esp + 4]
     mov eax, 1
@@ -184,7 +184,7 @@ atomic_increment:
     inc eax
     ret
 
-global atomic_decrement                 ; u32 atomic_decrement(u32 *p)
+global atomic_decrement                 ; @gbind: fn(p: *u32) -> u32
 atomic_decrement:
     mov edx, [esp + 4]
     mov eax, -1
@@ -192,14 +192,14 @@ atomic_decrement:
     dec eax
     ret
 
-global atomic_exchange                  ; u32 atomic_exchange(u32 *p, u32 v)
+global atomic_exchange                  ; @gbind: fn(p: *u32, v: u32) -> u32
 atomic_exchange:
     mov ecx, [esp + 4]
     mov eax, [esp + 8]
     xchg [ecx], eax
     ret
 
-global atomic_compare_exchange          ; bool (u32 *p, u32 expected, u32 desired)
+global atomic_compare_exchange          ; @gbind: fn(p: *u32, expected: u32, desired: u32) -> bool
 atomic_compare_exchange:
     mov edx, [esp + 4]
     mov eax, [esp + 8]
@@ -210,7 +210,7 @@ atomic_compare_exchange:
     ret
 
 ; ------------------------------------------------------------ spinlocks -----
-global spinlock_acquire
+global spinlock_acquire                 ; @gbind: fn(lock: *u32)
 spinlock_acquire:
     mov edx, [esp + 4]
 .retry:
@@ -224,7 +224,7 @@ spinlock_acquire:
 .done:
     ret
 
-global spinlock_release
+global spinlock_release                 ; @gbind: fn(lock: *u32)
 spinlock_release:
     mov edx, [esp + 4]
     mov dword [edx], 0
@@ -241,24 +241,24 @@ disable_interrupts:
     cli
     ret
 
-global halt
+global halt                             ; @gbind: ignore
 halt:
     hlt
     ret
 
-global get_eflags
+global get_eflags                       ; @gbind: fn() -> u32
 get_eflags:
     pushfd
     pop eax
     ret
 
-global set_eflags
+global set_eflags                       ; @gbind: fn(flags: u32)
 set_eflags:
     push dword [esp + 4]
     popfd
     ret
 
-global cpuid_available
+global cpuid_available                  ; @gbind: fn() -> bool
 cpuid_available:
     pushfd
     pop eax
@@ -275,7 +275,7 @@ cpuid_available:
     movzx eax, al
     ret
 
-global get_cpuid                        ; void get_cpuid(u32 leaf, u32 out[4])
+global get_cpuid                        ; @gbind: fn(leaf: u32, out: *u32)
 get_cpuid:
     push ebx
     push edi
@@ -291,38 +291,38 @@ get_cpuid:
     pop ebx
     ret
 
-global read_tsc                         ; u64 read_tsc(void)  -> EDX:EAX
+global read_tsc                         ; @gbind: fn() -> u64
 read_tsc:
     rdtsc
     ret
 
-global get_cr0
+global get_cr0                          ; @gbind: fn() -> u32
 get_cr0:
     mov eax, cr0
     ret
-global set_cr0
+global set_cr0                          ; @gbind: fn(val: u32)
 set_cr0:
     mov eax, [esp + 4]
     mov cr0, eax
     ret
-global get_cr2
+global get_cr2                          ; @gbind: fn() -> u32
 get_cr2:
     mov eax, cr2
     ret
-global get_cr3
+global get_cr3                          ; @gbind: fn() -> u32
 get_cr3:
     mov eax, cr3
     ret
-global set_cr3
+global set_cr3                          ; @gbind: fn(val: u32)
 set_cr3:
     mov eax, [esp + 4]
     mov cr3, eax
     ret
-global get_cr4
+global get_cr4                          ; @gbind: fn() -> u32
 get_cr4:
     mov eax, cr4
     ret
-global set_cr4
+global set_cr4                          ; @gbind: fn(val: u32)
 set_cr4:
     mov eax, [esp + 4]
     mov cr4, eax
@@ -334,13 +334,13 @@ flush_tlb:
     mov cr3, eax
     ret
 
-global flush_tlb_single
+global flush_tlb_single                 ; @gbind: fn(addr: u32)
 flush_tlb_single:
     mov eax, [esp + 4]
     invlpg [eax]
     ret
 
-global load_gdt                         ; void load_gdt(gdt_ptr_t *p)
+global load_gdt                         ; @gbind: fn(ptr: *u8)
 load_gdt:
     mov eax, [esp + 4]
     lgdt [eax]
@@ -354,20 +354,20 @@ load_gdt:
 .flush:
     ret
 
-global load_idt
+global load_idt                         ; @gbind: fn(ptr: *u8)
 load_idt:
     mov eax, [esp + 4]
     lidt [eax]
     ret
 
-global load_tr
+global load_tr                          ; @gbind: fn(sel: u16)
 load_tr:
     mov ax, [esp + 4]
     ltr ax
     ret
 
 ; ------------------------------------------------------------ memory ops ----
-global fast_memcpy                      ; void fast_memcpy(void *d, const void *s, u32 n)
+global fast_memcpy                      ; @gbind: fn(dst: *u8, src: *u8, n: u32)
 fast_memcpy:
     push edi
     push esi
@@ -385,7 +385,7 @@ fast_memcpy:
     pop edi
     ret
 
-global fast_memset                      ; void fast_memset(void *d, u8 v, u32 n)
+global fast_memset                      ; @gbind: fn(dst: *u8, val: u8, n: u32)
 fast_memset:
     push edi
     mov edi, [esp + 8]

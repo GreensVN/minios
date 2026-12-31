@@ -1,10 +1,10 @@
 # G Language Extension for VS Code (`glsp`)
 
-Extension VS Code chính thức cho ngôn ngữ hệ thống **G** (`.g`), cung cấp **syntax highlighting** (TextMate grammar + đóng mở ngoặc/comment tự động) và kết nối trực tiếp tới Language Server [`tools/glsp.py`](../../tools/glsp.py) qua JSON-RPC stdio.
+Extension VS Code chính thức cho ngôn ngữ hệ thống **G** (`.g`), cung cấp **syntax highlighting** (TextMate grammar + đóng mở ngoặc/comment tự động) và kết nối trực tiếp tới Language Server [`tools/glsp/`](../../tools/glsp/) qua JSON-RPC stdio.
 
 ## Yêu cầu hệ thống
 - **VS Code** `>= 1.80.0`
-- **Python 3** (`python3` trên Linux/macOS hoặc `python` trên Windows) để chạy `tools/glsp.py`
+- **Python 3** (`python3` trên Linux/macOS hoặc `python` trên Windows) để chạy `tools/glsp/__main__.py` (hoặc `python3 -m tools.glsp`)
 - **Node.js & npm** (chỉ cần khi phát triển hoặc tự đóng gói `.vsix`)
 
 ## Tính năng hỗ trợ
@@ -36,7 +36,7 @@ npm run lint
 ```
 1. Mở thư mục `G/editors/vscode` trong VS Code.
 2. Nhấn **F5** để mở cửa sổ **Extension Development Host**.
-3. Mở một tệp `.g` bất kỳ trong kho `G/` — extension sẽ tự tìm `tools/glsp.py` và khởi động `glsp`.
+3. Mở một tệp `.g` bất kỳ trong kho `G/` — extension sẽ tự tìm `tools/glsp/__main__.py` và khởi động `glsp`.
 4. Có thể khởi động lại server bất cứ lúc nào qua Command Palette (`Ctrl+Shift+P`) → **G: Restart Language Server (glsp)**.
 
 ## Đóng gói & cài đặt tệp `.vsix`
@@ -70,7 +70,7 @@ Lệnh trên sẽ tạo tệp `g-lang-0.30.0.vsix` ngay trong thư mục `G/edit
 
 | Khóa | Mặc định | Mô tả |
 |---|---|---|
-| `glsp.pythonPath` | `"python3"` | Trình thông dịch Python để chạy `tools/glsp.py` (trên Windows thường đặt `"python"` hoặc `"py"`). |
+| `glsp.pythonPath` | `"python3"` | Trình thông dịch Python để chạy `tools/glsp/__main__.py` (hoặc `python3 -m tools.glsp`) (trên Windows thường đặt `"python"` hoặc `"py"`). |
 | `glsp.serverPath` | `""` | Đường dẫn tùy chọn tới `tools/glsp.py` (hỗ trợ `${workspaceFolder}`). Để trống để tự tìm trong workspace hoặc thư mục `G/`. |
 | `glsp.freestanding` | `false` | Bật cờ `--freestanding` khi phát triển kernel/OS. |
 | `glsp.target` | `""` | Target triple truyền vào `--target` (vd `x86_64-linux`, `x86_64-elf`, `i686-elf`, `wasm32`). |

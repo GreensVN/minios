@@ -1,1 +1,1 @@
-lỗi kiểu/ngữ nghĩa: 'P' là struct generic — cần đối số kiểu
+lỗi kiểu/ngữ nghĩa: 'P' là struct generic — cần đối số kiểu, vd 'P<A>{...}'

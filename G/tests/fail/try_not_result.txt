@@ -1,1 +1,1 @@
-lỗi kiểu/ngữ nghĩa: 'try' cần một giá trị kiểu Result (struct có 'ok', 'val', 'err'), nhận 'int'
+lỗi kiểu/ngữ nghĩa: 'try' cần giá trị kiểu Result<T, E>, Option<T> hoặc struct Result (có 'ok', 'val', 'err'), nhận 'int'

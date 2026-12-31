@@ -138,6 +138,7 @@ class Interp:
         self.funcs = {f.name: f for f in mod.funcs}
         self.structs = {s.name: s for s in mod.structs}
         self.enums = {e.name: dict(e.variants) for e in mod.enums}
+        self.tagged_enums = {e.name: e for e in mod.enums if getattr(e, "is_tagged", False)}
         self.globals = {}
         self.steps = 0
         self._depth = 0
@@ -190,12 +191,19 @@ class Interp:
             return 0
         if ty.kind == "array" and isinstance(ty.n, int):
             return Ptr(self._flat_array(ty), 0)
-        if ty.kind == "struct":
+        if ty.kind in ("struct", "closure"):
             st = self.structs.get(ty.name)
             sv = StructVal(ty.name)
             if st:
                 for fn, ft in st.fields:
                     sv.fields[fn] = self._zero(ft)
+            return sv
+        if ty.kind == "enum" and ty.name in self.tagged_enums:
+            en = self.tagged_enums[ty.name]
+            sv = StructVal(ty.name, {"tag": 0})
+            for vn, ptypes in (en.payloads or {}).items():
+                for i, pt in enumerate(ptypes):
+                    sv.fields[f"data.{vn}._{i}"] = self._zero(pt)
             return sv
         if ty.kind == "slice":
             return Slice(Ptr(Cell(0, "empty"), 0), 0)
@@ -683,11 +691,28 @@ class Interp:
             return chr(s[i])
         if name and name.startswith("_g_enum_") and name.endswith("_name"):
             en = name[len("_g_enum_"):-len("_name")]
+            tag_v = (a[0].fields.get("tag", 0)
+                     if isinstance(a[0], StructVal) else self._num(a[0]))
             for k, v in self.enums.get(en, {}).items():
-                if v == self._num(a[0]):
+                if v == tag_v:
                     return k
             return "?"
         if name and name.startswith("_g_eq_"):
+            en_name = name[len("_g_eq_"):]
+            en = self.tagged_enums.get(en_name)
+            if en is not None and isinstance(a[0], StructVal) and isinstance(a[1], StructVal):
+                t0 = a[0].fields.get("tag", 0)
+                t1 = a[1].fields.get("tag", 0)
+                if t0 != t1:
+                    return False
+                for vn, vv in en.variants:
+                    if vv == t0:
+                        for i in range(len((en.payloads or {}).get(vn, ()))):
+                            fk = f"data.{vn}._{i}"
+                            if not _deep_eq(a[0].fields.get(fk), a[1].fields.get(fk)):
+                                return False
+                        return True
+                return True
             return _deep_eq(a[0], a[1])
         if name == "g_str_upper":
             return "".join(c.upper() if "a" <= c <= "z" else c for c in _s(a[0]))

@@ -48,6 +48,10 @@ class GType:
             ps = ", ".join(str(p) for p in self.params)
             r = str(self.ret) if self.ret is not None else "void"
             return f"fn({ps}) -> {r}"
+        if self.kind == "closure":
+            ps = ", ".join(str(p) for p in self.params)
+            r = str(self.ret) if self.ret is not None else "void"
+            return f"Fn({ps}) -> {r}"
         return self.kind
 
 
