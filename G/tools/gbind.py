@@ -1,30 +1,32 @@
 #!/usr/bin/env python3
 """
-gbind — sinh khai báo 'extern fn' của G từ header C.
+gbind — sinh khai báo 'extern fn' của G từ header C (.h) và mã hợp ngữ NASM (.asm).
 
 VÌ SAO LÀ CÔNG CỤ RIÊNG, KHÔNG PHẢI TÍNH NĂNG CỦA COMPILER
 ==========================================================
 Đây chính là ranh giới G-Core / G-Ext: **core không được biết** về hệ sinh thái
-nào cả. Nếu nhét bộ sinh binding vào compiler thì mai lại phải nhét Python, rồi
-CUDA, rồi JNI... và core phình ra mãi. Ở dạng công cụ ngoài, nó dùng đúng những
-gì compiler đã công khai (`extern fn`, `@link`, `@symbol`) và có thể thay bằng
-bộ sinh khác cho hệ sinh thái khác mà **không đụng vào compiler**.
+nào cả. Ở dạng công cụ ngoài, `gbind` chỉ sinh mã G dùng các cơ chế công khai
+(`extern fn`, `pub extern fn`, `@link`, `@symbol`) nên có thể mở rộng cho C,
+NASM hoặc hệ sinh thái khác mà **không đụng vào trình biên dịch**.
 
 CÁCH DÙNG
 =========
-    python3 tools/gbind.py /usr/include/zlib.h --link z > zlib.g
-    python3 tools/gbind.py my.h --prefix my_ --module my
+    python3 tools/gbind.py /usr/include/zlib.h --link z -o zlib.g
+    python3 tools/gbind.py my.h --prefix my_ --strip-prefix --pub -o my.g
+    python3 tools/gbind.py boot/interrupts.asm --pub --exclude halt -o kernel/asm_bindings.g
 
-GIỚI HẠN — CỐ Ý
-===============
-Đây là bộ phân tích C **theo dòng, thực dụng**, không phải trình biên dịch C.
-Nó xử lý các khai báo hàm phẳng (dạng phổ biến nhất trong header) và **BỎ QUA
-có báo cáo** những gì không chắc: macro, hàm biến-đối-số, con trỏ hàm lồng,
-kiểu chưa biết. Sinh ra một binding SAI nguy hiểm hơn nhiều so với bỏ sót một
-hàm — nên khi nghi ngờ, nó bỏ qua và ghi lý do vào phần chú thích.
+CHÚ THÍCH TRONG NASM (.asm)
+===========================
+Mặc định mọi ký hiệu `global <tên>` (kể cả sinh từ `%macro`) được ánh xạ thành
+`extern fn <tên>()` (không tham số, trả về `void`). Có thể chỉ định chữ ký G
+hoặc bỏ qua bằng chú thích `; @gbind:` ngay trên dòng `global` hoặc dòng liền trước:
+    ; @gbind: fn(ptr: *u8)
+    global load_gdt
+    global halt            ; @gbind: ignore
 """
 
 import argparse
+import os
 import re
 import sys
 
@@ -205,7 +207,7 @@ def parse_header_full(text):
             stmt = stmt.strip()
             if not stmt:
                 continue
-            fm = re.match(r"^(?P<ty>.*?)\s+(?P<nm>[A-Za-z_]\w*)(?P<arr>\s*\[\s*\d*\s*\])?$", stmt)
+            fm = re.match(r"^(?P<ty>.*?[\s\*])(?P<nm>[A-Za-z_]\w*)(?P<arr>\s*\[\s*\d*\s*\])?$", stmt)
             if not fm:
                 ok = False
                 break
@@ -287,41 +289,239 @@ def parse_header(text):
     return out, skipped
 
 
-def main():
+# ---------- Bộ phân tích NASM (.asm) ----------
+
+_NASM_MACRO_START = re.compile(
+    r"^\s*%macro\s+(?P<name>[A-Za-z_]\w*)\s+(?P<argc>\d+)(?:\s|$)", re.I
+)
+_NASM_MACRO_END = re.compile(r"^\s*%endmacro\b", re.I)
+_NASM_GLOBAL = re.compile(r"^\s*global\s+(?P<syms>.+)$", re.I)
+_GBIND_DIRECTIVE = re.compile(r"@gbind\s*:\s*(?P<spec>.+?)\s*$")
+_GBIND_FN_SPEC = re.compile(
+    r"^fn\s*\((?P<params>[^)]*)\)(?:\s*->\s*(?P<ret>.+))?$"
+)
+
+
+def _parse_gbind_annotation(comment: str):
+    """Phân tích `; @gbind: ...`.
+    Trả về:
+      - `None` nếu không có chú thích `@gbind:`
+      - `("ignore", None)` nếu là `@gbind: ignore`
+      - `("sig", (params_list, ret_str))` nếu là `@gbind: fn(...) [-> R]`
+      - `("error", reason)` nếu cú pháp không hợp lệ.
+    """
+    m = _GBIND_DIRECTIVE.search(comment)
+    if not m:
+        return None
+    spec = m.group("spec").strip()
+    if spec.lower() in ("ignore", "skip"):
+        return ("ignore", None)
+    fm = _GBIND_FN_SPEC.match(spec)
+    if not fm:
+        return ("error", f"chú thích @gbind không hợp lệ: '{spec}'")
+    raw_params = fm.group("params").strip()
+    params = [p.strip() for p in _split_top_level_commas(raw_params) if p.strip()] if raw_params else []
+    ret = (fm.group("ret") or "void").strip()
+    return ("sig", (params, ret))
+
+
+def _expand_nasm_macro_globals(macro_body_globals, macro_args):
+    """Thay thế `%1`, `%2`, ... trong các dòng `global` của macro NASM."""
+    expanded = []
+    for pat in macro_body_globals:
+        sym = pat
+        for idx, val in enumerate(macro_args, 1):
+            sym = sym.replace(f"%{idx}", val)
+        if "%" not in sym:
+            expanded.append(sym)
+    return expanded
+
+
+def parse_nasm(text: str):
+    """Phân tích tệp NASM (.asm) -> `(fns, skipped)`.
+
+    Hỗ trợ:
+    - Khai báo `global foo`, `global a, b`, `global foo:function`
+    - Macro `%macro NAME N ... global isr%1 ... %endmacro` và lời gọi macro ở cấp ngoài
+    - Chú thích chữ ký `; @gbind: fn(ptr: *u8) -> u32` hoặc `; @gbind: ignore`
+      đặt cùng dòng với `global` hoặc trên dòng chú thích liền trước.
+    """
+    macros = {}  # name -> (argc, list[global_sym_pattern])
+    in_macro = None
+    macro_globals = []
+    top_lines = []
+
+    for raw_line in text.splitlines():
+        code, sep, comment = raw_line.partition(";")
+        if in_macro is not None:
+            if _NASM_MACRO_END.match(code):
+                mname, margc = in_macro
+                macros[mname] = (margc, macro_globals)
+                in_macro = None
+                macro_globals = []
+                continue
+            gm = _NASM_GLOBAL.match(code)
+            if gm:
+                for item in gm.group("syms").split(","):
+                    sym = item.strip().split(":", 1)[0].strip()
+                    if sym:
+                        macro_globals.append(sym)
+            continue
+
+        ms = _NASM_MACRO_START.match(code)
+        if ms:
+            in_macro = (ms.group("name"), int(ms.group("argc")))
+            macro_globals = []
+            continue
+
+        top_lines.append((code, comment if sep else ""))
+
+    out, skipped = [], []
+    seen = set()
+    pending_ann = None
+
+    def _emit_symbol(sym_name: str, ann):
+        if sym_name in seen:
+            return
+        seen.add(sym_name)
+        if not re.match(r"^[A-Za-z_]\w*$", sym_name):
+            skipped.append((sym_name, "tên ký hiệu không hợp lệ trong G"))
+            return
+        if sym_name in _G_KEYWORDS:
+            skipped.append((sym_name, "trùng từ khóa của G"))
+            return
+        if ann is not None:
+            kind, val = ann
+            if kind == "ignore":
+                skipped.append((sym_name, "bỏ qua theo @gbind: ignore"))
+                return
+            if kind == "error":
+                skipped.append((sym_name, val))
+                return
+            params, ret = val
+            out.append((sym_name, params, ret))
+            return
+        out.append((sym_name, [], "void"))
+
+    for code, comment in top_lines:
+        stripped = code.strip()
+        inline_ann = _parse_gbind_annotation(comment) if comment else None
+
+        if not stripped:
+            if inline_ann is not None:
+                pending_ann = inline_ann
+            elif not comment.strip():
+                pending_ann = None
+            continue
+
+        ann = inline_ann if inline_ann is not None else pending_ann
+        pending_ann = None
+
+        gm = _NASM_GLOBAL.match(stripped)
+        if gm:
+            for item in gm.group("syms").split(","):
+                sym = item.strip().split(":", 1)[0].strip()
+                if sym:
+                    _emit_symbol(sym, ann)
+            continue
+
+        # Kiểm tra lời gọi macro NASM: `MACRO_NAME arg1, arg2`
+        parts = stripped.split(None, 1)
+        mname = parts[0]
+        if mname in macros:
+            margc, mglobals = macros[mname]
+            if mglobals:
+                raw_args = parts[1] if len(parts) > 1 else ""
+                margs = [a.strip() for a in raw_args.split(",") if a.strip()] if raw_args else []
+                if len(margs) >= margc:
+                    for sym in _expand_nasm_macro_globals(mglobals, margs):
+                        _emit_symbol(sym, ann)
+
+    return out, skipped
+
+
+def _detect_mode(path: str, mode: str) -> str:
+    if mode != "auto":
+        return mode
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".asm", ".s", ".inc", ".nasm"):
+        return "nasm"
+    return "c"
+
+
+def main(argv=None):
     ap = argparse.ArgumentParser(
-        description="Sinh khai báo 'extern fn' của G từ header C")
-    ap.add_argument("header", help="đường dẫn tới file .h")
+        description="Sinh khai báo 'extern fn' của G từ header C (.h) hoặc NASM (.asm)")
+    ap.add_argument("inputs", nargs="+", help="đường dẫn tới file .h hoặc .asm")
+    ap.add_argument("--mode", choices=("auto", "c", "nasm"), default="auto",
+                    help="chế độ phân tích: auto (theo đuôi file), c hoặc nasm")
     ap.add_argument("--link", help="tên thư viện -> thêm '@link(\"...\")'")
     ap.add_argument("--prefix", default="",
                     help="chỉ lấy hàm có tiền tố này")
     ap.add_argument("--strip-prefix", action="store_true",
                     help="bỏ tiền tố khỏi tên G (dùng '@symbol' giữ tên thật)")
+    ap.add_argument("--pub", action="store_true",
+                    help="thêm 'pub' trước khai báo struct/enum sinh ra")
+    ap.add_argument("--exclude", action="append", default=[],
+                    help="bỏ qua ký hiệu (lặp lại hoặc phân tách bằng dấu phẩy)")
     ap.add_argument("-o", "--output", help="ghi ra file (mặc định: stdout)")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
-    try:
-        with open(args.header, encoding="utf-8", errors="replace") as f:
-            text = f.read()
-    except OSError as e:
-        print(f"gbind: không đọc được '{args.header}': {e}", file=sys.stderr)
-        return 1
+    excludes = set()
+    for item in args.exclude:
+        for name in item.split(","):
+            n = name.strip()
+            if n:
+                excludes.add(n)
 
-    type_decls, fns, skipped = parse_header_full(text)
+    all_type_decls = []
+    all_fns = []
+    all_skipped = []
+    seen_fns = set()
+
+    for inp in args.inputs:
+        try:
+            with open(inp, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError as e:
+            print(f"gbind: không đọc được '{inp}': {e}", file=sys.stderr)
+            return 1
+
+        mode = _detect_mode(inp, args.mode)
+        if mode == "nasm":
+            fns, skipped = parse_nasm(text)
+            type_decls = []
+        else:
+            type_decls, fns, skipped = parse_header_full(text)
+
+        all_type_decls.extend(type_decls)
+        for fn in fns:
+            if fn[0] in excludes:
+                all_skipped.append((fn[0], "bỏ qua theo --exclude"))
+                continue
+            if fn[0] in seen_fns:
+                continue
+            seen_fns.add(fn[0])
+            all_fns.append(fn)
+        all_skipped.extend(skipped)
+
     if args.prefix:
-        fns = [f for f in fns if f[0].startswith(args.prefix)]
+        all_fns = [f for f in all_fns if f[0].startswith(args.prefix)]
 
+    src_list = ", ".join(args.inputs)
+    pub_kw = "pub " if args.pub else ""
     lines = [
-        f"// Sinh tự động bởi tools/gbind.py từ '{args.header}'",
-        "// KIỂM LẠI trước khi dùng: gbind là bộ phân tích thực dụng, không",
-        "// phải trình biên dịch C. Chữ ký sai sẽ hỏng ABI lúc chạy.",
+        f"// Sinh tự động bởi tools/gbind.py từ '{src_list}'",
+        "// KIỂM LẠI trước khi dùng: gbind là bộ phân tích thực dụng.",
+        "// Chữ ký sai sẽ hỏng ABI lúc chạy.",
         "",
     ]
-    if type_decls:
-        for td in type_decls:
-            lines.append(td)
+    if all_type_decls:
+        for td in all_type_decls:
+            lines.append(f"{pub_kw}{td}" if pub_kw else td)
             lines.append("")
     tag = f'@link("{args.link}") ' if args.link else ""
-    for name, params, ret in fns:
+    for name, params, ret in all_fns:
         gname = name
         sym = ""
         if args.strip_prefix and args.prefix and name.startswith(args.prefix):
@@ -331,19 +531,22 @@ def main():
         r = "" if ret == "void" else f" -> {ret}"
         lines.append(f"{tag}{sym}extern fn {gname}({', '.join(params)}){r}")
 
-    if skipped:
-        lines += ["", f"// BỎ QUA {len(skipped)} khai báo (không chắc chắn):"]
-        for n, why in skipped[:40]:
+    if all_skipped:
+        lines += ["", f"// BỎ QUA {len(all_skipped)} khai báo (không chắc chắn hoặc bị lọc):"]
+        for n, why in all_skipped[:40]:
             lines.append(f"//   {n}: {why}")
-        if len(skipped) > 40:
-            lines.append(f"//   ... và {len(skipped) - 40} khai báo nữa")
+        if len(all_skipped) > 40:
+            lines.append(f"//   ... và {len(all_skipped) - 40} khai báo nữa")
 
     text_out = "\n".join(lines) + "\n"
     if args.output:
+        out_dir = os.path.dirname(os.path.abspath(args.output))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
         with open(args.output, "w", encoding="utf-8") as f:
             f.write(text_out)
-        print(f"gbind: {len(fns)} hàm -> {args.output} "
-              f"({len(skipped)} bỏ qua)", file=sys.stderr)
+        print(f"gbind: {len(all_fns)} hàm -> {args.output} "
+              f"({len(all_skipped)} bỏ qua)", file=sys.stderr)
     else:
         sys.stdout.write(text_out)
     return 0
