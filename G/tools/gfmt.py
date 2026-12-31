@@ -2,7 +2,7 @@
 """
 gfmt — Bộ định dạng mã nguồn chuẩn cho ngôn ngữ G.
 
-Dùng chung trực tiếp với Language Server `tools/glsp.py` (`textDocument/formatting`)
+Dùng chung trực tiếp với Language Server `tools/glsp/` (`textDocument/formatting`)
 để bảo đảm kết quả định dạng giữa CLI, CI và VS Code luôn đồng nhất 100%.
 
 CÁCH DÙNG
@@ -253,6 +253,7 @@ def _format_tokens_inline(tokens: list) -> str:
     out = []
     angle_depth = 0
     prev_was_generic_close = False
+    in_lambda_params = False
     for idx, (kind, val) in enumerate(tokens):
         if idx == 0:
             out.append(val)
@@ -280,6 +281,14 @@ def _format_tokens_inline(tokens: list) -> str:
 
         is_generic_close = (kind == "op" and val == ">" and angle_depth > 0)
         is_generic_open = (kind == "op" and val == "<" and _is_generic_open(tokens, idx))
+        is_lambda_close = (kind == "op" and val == "|" and in_lambda_params)
+        is_lambda_open = (
+            kind == "op" and val == "|" and not in_lambda_params and (
+                idx == 0
+                or (prev_k == "op" and prev_v in _FMT_UNARY_PREV_OPS)
+                or (prev_k == "kw" and prev_v in _FMT_UNARY_PREV_KWS)
+            )
+        )
 
         need_space = True
 
@@ -294,6 +303,8 @@ def _format_tokens_inline(tokens: list) -> str:
         elif is_generic_open or is_generic_close:
             need_space = False
         elif prev_k == "op" and prev_v == "<" and angle_depth > 0:
+            need_space = False
+        elif is_lambda_close or (prev_k == "op" and prev_v == "|" and in_lambda_params):
             need_space = False
         elif prev_k == "op" and prev_v in ("@", "(", "["):
             need_space = False
@@ -330,6 +341,10 @@ def _format_tokens_inline(tokens: list) -> str:
             angle_depth += 1
         elif is_generic_close:
             angle_depth -= 1
+        if is_lambda_open:
+            in_lambda_params = True
+        elif is_lambda_close:
+            in_lambda_params = False
         prev_was_generic_close = is_generic_close
 
     return "".join(out)
