@@ -38,31 +38,37 @@ _EFFECTFUL = {"store", "call", "callptr", "asm", "panic", "check",
 
 
 class Stats:
-    __slots__ = ("folded", "copies", "dead", "blocks", "branches", "mem", "cse", "hoisted")
+    __slots__ = ("folded", "copies", "dead", "blocks", "branches", "mem",
+                 "cse", "hoisted", "inlined", "devirt", "sroa")
 
     def __init__(self):
         self.folded = self.copies = self.dead = self.blocks = 0
         self.branches = self.mem = self.cse = self.hoisted = 0
+        self.inlined = self.devirt = self.sroa = 0
 
     def total(self):
         return (self.folded + self.copies + self.dead + self.blocks
-                + self.branches + self.mem + self.cse + self.hoisted)
+                + self.branches + self.mem + self.cse + self.hoisted
+                + self.inlined + self.devirt + self.sroa)
 
     def __str__(self):
         return (f"gấp hằng {self.folded}, sao chép {self.copies}, "
                 f"lệnh chết {self.dead}, block {self.blocks}, "
-                f"nhánh {self.branches}, ô nhớ {self.mem}, CSE {self.cse}, LICM {self.hoisted}")
+                f"nhánh {self.branches}, ô nhớ {self.mem}, CSE {self.cse}, "
+                f"LICM {self.hoisted}, inline {self.inlined}, devirt {self.devirt}, "
+                f"SROA {self.sroa}")
 
 
 # ----------------------------------------------------------------------
-def optimize(mod: I.Module, stats: Stats = None) -> Stats:
-    st = stats or Stats()
+def _optimize_funcs(mod: I.Module, st: Stats):
     for f in mod.funcs:
         if f.is_extern or not f.blocks:
             continue
         for _ in range(MAX_ROUNDS):
             before = st.total()
+            sroa(mod, f, st)
             mem2reg(f, st)
+            devirt_callptr(f, st)
             const_fold(f, st)
             copy_prop(f, st)
             local_cse(f, st)
@@ -71,6 +77,17 @@ def optimize(mod: I.Module, stats: Stats = None) -> Stats:
             dce(f, st)
             if st.total() == before:
                 break
+
+
+def optimize(mod: I.Module, stats: Stats = None) -> Stats:
+    st = stats or Stats()
+    _optimize_funcs(mod, st)
+    for _ in range(3):
+        before = st.total()
+        inline_functions(mod, st)
+        if st.total() == before:
+            break
+        _optimize_funcs(mod, st)
     return st
 
 
@@ -131,7 +148,7 @@ def mem2reg(f: I.Func, st: Stats):
             if ins.op == "alloca" and ins.dst is not None:
                 ty = ins.type.elem if ins.type is not None else None
                 ok = ty is not None and ty.kind in (
-                    "int", "float", "bool", "char", "enum", "str", "ptr")
+                    "int", "float", "bool", "char", "enum", "str", "ptr", "func")
                 info[ins.dst.name] = {"ok": ok, "blocks": set(), "other": False}
     for b in f.blocks:
         for ins in b.instrs:
@@ -179,11 +196,32 @@ def mem2reg(f: I.Func, st: Stats):
             elif ins.op == "load" and b.label == entry_label and nm not in seen_store:
                 bad_ro.add(nm)
 
+    # Alloca 1-block (khác entry) mà load trước store đầu tiên và có store sau đó
+    # có thể nằm trong vòng lặp -> không promote; còn nếu store_counts == 0 thì luôn là 0.
+    bad_loop_1b = set()
+    for b in f.blocks:
+        if b.label == entry_label:
+            continue
+        seen_st = set()
+        for ins in b.instrs:
+            if not ins.args or not isinstance(ins.args[0], I.Value) or ins.args[0].kind != "temp":
+                continue
+            nm = ins.args[0].name
+            if nm not in info:
+                continue
+            if ins.op == "store":
+                seen_st.add(nm)
+            elif ins.op == "load" and nm not in seen_st and store_counts.get(nm, 0) > 0:
+                bad_loop_1b.add(nm)
+
+    zero_promo = {n for n, d in info.items()
+                  if d["ok"] and not d["other"] and store_counts.get(n, 0) == 0}
     ro_promo = {n for n, d in info.items()
                 if d["ok"] and not d["other"] and len(d["blocks"]) > 1
                 and store_counts.get(n) == 1 and n in entry_store_val and n not in bad_ro}
-    promo = {n for n, d in info.items()
-             if d["ok"] and not d["other"] and len(d["blocks"]) <= 1} | ro_promo
+    promo = ({n for n, d in info.items()
+              if d["ok"] and not d["other"] and len(d["blocks"]) <= 1 and n not in bad_loop_1b}
+             | ro_promo | zero_promo)
     # Loại các ô mà load/store dùng KIỂU KHÁC nhau: giá trị cất vào mang kiểu
     # nguồn, còn 'load' mang kiểu đích — chênh lệch đó chính là phép mở rộng
     # dấu/bề rộng mà backend sẽ sinh. Bỏ ô đi thì phép ấy biến mất
@@ -209,7 +247,12 @@ def mem2reg(f: I.Func, st: Stats):
                     bad.add(nm)
                 elif ins.op == "store" and len(ins.args) > 1 \
                         and not _same_type(ins.args[1].type, want):
-                    bad.add(nm)
+                    v1 = ins.args[1]
+                    if not (v1.kind == "const" and isinstance(v1.const, int)
+                            and not isinstance(v1.const, bool)
+                            and want is not None and want.kind == "int"
+                            and v1.type is not None and v1.type.kind == "int"):
+                        bad.add(nm)
         promo -= bad
     if not promo:
         return
@@ -223,27 +266,36 @@ def mem2reg(f: I.Func, st: Stats):
         for ins in b.instrs:
             if ins.op == "alloca" and ins.dst is not None \
                     and ins.dst.name in promo:
-                cur[ins.dst.name] = I.Value(
-                    "const", const=0,
-                    type=ins.type.elem if ins.type is not None else None)
+                cur[ins.dst.name] = _zero_const(
+                    ins.type.elem if ins.type is not None else None)
                 st.mem += 1
                 continue
             if ins.op == "store" and ins.args and \
                     isinstance(ins.args[0], I.Value) and \
                     ins.args[0].kind == "temp" and ins.args[0].name in promo:
-                cur[ins.args[0].name] = ins.args[1]
+                v1 = ins.args[1]
+                want = slot_ty.get(ins.args[0].name)
+                if (v1.kind == "const" and isinstance(v1.const, int)
+                        and not isinstance(v1.const, bool)
+                        and want is not None and want.kind == "int"
+                        and not _same_type(v1.type, want)):
+                    v1 = I.Value("const", const=_wrap(v1.const, want), type=want)
+                cur[ins.args[0].name] = v1
                 if bi == 0 and ins.args[0].name in ro_promo:
-                    ro_vals[ins.args[0].name] = ins.args[1]
+                    ro_vals[ins.args[0].name] = v1
                 st.mem += 1
                 continue
             if (ins.op == "load" and ins.args
                     and isinstance(ins.args[0], I.Value)
                     and ins.args[0].kind == "temp"
                     and ins.args[0].name in promo and ins.dst is not None):
-                have = cur.get(ins.args[0].name)
+                nm = ins.args[0].name
+                have = cur.get(nm)
+                if have is None and nm in zero_promo:
+                    have = _zero_const(slot_ty.get(nm))
                 # CHỈ thay khi kiểu KHỚP: 'load : i64' của một ô chứa giá trị
                 # u32 mang theo phép mở rộng dấu mà backend sẽ sinh; bỏ ô nhớ
-                # đi thì phép đó biến mất ('-w' với w:u32 in ra 4294967295 thay
+                # đi thì phép đó biến mất ('-w' với w:u32 in 4294967295 thay
                 # vì -1).
                 if have is not None:
                     _replace_uses_fast(use_map, ins.dst.name, have)
@@ -597,3 +649,493 @@ def _replace_uses_fast(use_map, name, newv):
 def _replace_uses(f: I.Func, name, newv):
     use_map = _build_use_map(f)
     _replace_uses_fast(use_map, name, newv)
+
+
+# ======================================================================
+# Devirtualization (callptr trên con trỏ hàm hằng -> call trực tiếp)
+# ======================================================================
+
+def devirt_callptr(f: I.Func, st: Stats):
+    """Đổi 'callptr @fn, args...' thành 'call @fn(args...)' để mở đường inline."""
+    for b in f.blocks:
+        for ins in b.instrs:
+            if (ins.op == "callptr" and ins.args
+                    and isinstance(ins.args[0], I.Value)
+                    and ins.args[0].kind == "func"):
+                callee = ins.args[0].name
+                ins.op = "call"
+                ins.args = list(ins.args[1:])
+                ins.extra = dict(ins.extra, callee=callee)
+                st.devirt += 1
+
+
+# ======================================================================
+# Function Inlining (inline hàm nhỏ & lambda vào điểm gọi)
+# ======================================================================
+
+_INLINE_MAX_INSTRS = 32
+_INLINE_LAMBDA_MAX_INSTRS = 40
+_INLINE_MAX_BLOCKS = 8
+_INLINE_MAX_PER_CALLER = 16
+_INLINE_MAX_CALLER_INSTRS = 260
+_NOINLINE_ATTRS = {"noinline", "naked", "interrupt"}
+
+
+def _func_attr_names(f: I.Func) -> set:
+    out = set()
+    for a in (getattr(f, "attrs", None) or ()):
+        nm = getattr(a, "name", None)
+        if nm:
+            out.add(nm)
+        elif isinstance(a, str):
+            out.add(a)
+    return out
+
+
+def _is_inlinable(callee: I.Func) -> bool:
+    if callee.is_extern or not callee.blocks:
+        return False
+    if callee.name in ("main", "_g_init_globals"):
+        return False
+    attrs = _func_attr_names(callee)
+    if attrs & _NOINLINE_ATTRS:
+        return False
+    if len(callee.blocks) > _INLINE_MAX_BLOCKS:
+        return False
+    limit = (_INLINE_LAMBDA_MAX_INSTRS
+             if (callee.name.startswith(("__lambda_", "__closure_fn_", "__closure_adapt_"))
+                 or "inline" in attrs)
+             else _INLINE_MAX_INSTRS)
+    total_ins = 0
+    for b in callee.blocks:
+        for ins in b.instrs:
+            total_ins += 1
+            if ins.op in ("phi", "asm"):
+                return False
+            # Không inline hàm tự đệ quy trực tiếp
+            if ins.op == "call" and ins.extra.get("callee") == callee.name:
+                return False
+    return total_ins <= limit
+
+
+def _inline_call_site(caller: I.Func, blk_idx: int, ins_idx: int,
+                      callee: I.Func, site_id: int) -> bool:
+    b = caller.blocks[blk_idx]
+    call_ins = b.instrs[ins_idx]
+    if len(call_ins.args) != len(callee.params):
+        return False
+
+    pfx = f"inl{site_id}_"
+    pre_instrs = list(b.instrs[:ins_idx])
+    post_instrs = list(b.instrs[ins_idx + 1:])
+    orig_term = b.term
+    orig_label = b.label
+    cont_label = f"{pfx}cont"
+
+    hoisted_allocas = []
+    ret_slot = None
+    if (call_ins.dst is not None and callee.ret is not None
+            and callee.ret.kind != "void"):
+        ret_ty = call_ins.dst.type
+        ret_slot = I.temp(f"{pfx}ret", T.GType("ptr", elem=ret_ty))
+        hoisted_allocas.append(
+            I.Instr("alloca", dst=ret_slot, args=[], type=ret_slot.type,
+                    line=call_ins.line, col=call_ins.col)
+        )
+        post_instrs.insert(
+            0,
+            I.Instr("load", dst=call_ins.dst, args=[ret_slot], type=ret_ty,
+                    line=call_ins.line, col=call_ins.col)
+        )
+
+    # Bản đồ giá trị: tham số callee -> đối số tại điểm gọi; temp nội bộ -> prefix mới
+    val_map = {}
+    for p, arg in zip(callee.params, call_ins.args):
+        val_map[p.name] = arg
+    for cb in callee.blocks:
+        for ci in cb.instrs:
+            if ci.dst is not None:
+                val_map[ci.dst.name] = I.temp(f"{pfx}{ci.dst.name}", ci.dst.type)
+
+    label_map = {cb.label: f"{pfx}{cb.label}" for cb in callee.blocks}
+
+    def remap_val(v):
+        if isinstance(v, I.Value) and v.kind == "temp" and v.name in val_map:
+            return val_map[v.name]
+        return v
+
+    cloned_blocks = []
+    for cb in callee.blocks:
+        new_instrs = []
+        for ci in cb.instrs:
+            new_dst = val_map[ci.dst.name] if ci.dst is not None else None
+            new_args = [remap_val(a) for a in ci.args]
+            new_extra = dict(ci.extra)
+            cloned = I.Instr(ci.op, dst=new_dst, args=new_args, type=ci.type,
+                             extra=new_extra, line=ci.line, col=ci.col)
+            if ci.op == "alloca":
+                hoisted_allocas.append(cloned)
+            else:
+                new_instrs.append(cloned)
+
+        ct = cb.term
+        if ct is None:
+            new_term = I.Term("unreach")
+        elif ct.op == "ret":
+            if ret_slot is not None and ct.args:
+                new_instrs.append(
+                    I.Instr("store", dst=None,
+                            args=[ret_slot, remap_val(ct.args[0])],
+                            line=ct.line, col=ct.col)
+                )
+            new_term = I.Term("jump", labels=[cont_label],
+                              line=ct.line, col=ct.col)
+        elif ct.op in ("jump", "branch", "switch"):
+            new_term = I.Term(
+                ct.op,
+                args=[remap_val(a) for a in ct.args],
+                labels=[label_map[lb] for lb in ct.labels],
+                extra=dict(ct.extra),
+                line=ct.line, col=ct.col,
+            )
+        else:
+            new_term = I.Term(ct.op, args=[remap_val(a) for a in ct.args],
+                              labels=list(ct.labels), extra=dict(ct.extra),
+                              line=ct.line, col=ct.col)
+        cloned_blocks.append(I.Block(label=label_map[cb.label],
+                                     instrs=new_instrs, term=new_term))
+
+    cont_blk = I.Block(label=cont_label, instrs=post_instrs, term=orig_term)
+
+    # Đặt các alloca được kéo lên ngay đầu block entry của caller
+    if hoisted_allocas:
+        if blk_idx == 0:
+            pre_instrs = hoisted_allocas + pre_instrs
+        else:
+            caller.blocks[0].instrs = hoisted_allocas + caller.blocks[0].instrs
+
+    b.instrs = pre_instrs
+    b.term = I.Term("jump", labels=[cloned_blocks[0].label],
+                    line=call_ins.line, col=call_ins.col)
+    caller.blocks[blk_idx + 1:blk_idx + 1] = cloned_blocks + [cont_blk]
+
+    # Cập nhật nhãn đầu vào phi ở các block kế tiếp (nếu có)
+    for blk in caller.blocks:
+        for ins in blk.instrs:
+            if ins.op == "phi" and "labels" in ins.extra:
+                ins.extra["labels"] = [
+                    cont_label if lb == orig_label else lb
+                    for lb in ins.extra["labels"]
+                ]
+    return True
+
+
+def inline_functions(mod: I.Module, st: Stats):
+    """Inline các hàm nhỏ & lambda vào điểm gọi trực tiếp trong toàn module."""
+    funcs_map = {f.name: f for f in mod.funcs if not f.is_extern and f.blocks}
+    inlinable = {nm: f for nm, f in funcs_map.items() if _is_inlinable(f)}
+    if not inlinable:
+        return
+
+    site_id = st.inlined
+    for caller in mod.funcs:
+        if caller.is_extern or not caller.blocks:
+            continue
+        inlined_here = 0
+        caller_instrs = sum(len(b.instrs) for b in caller.blocks)
+        bi = 0
+        while bi < len(caller.blocks) and inlined_here < _INLINE_MAX_PER_CALLER:
+            if caller_instrs > _INLINE_MAX_CALLER_INSTRS:
+                break
+            b = caller.blocks[bi]
+            did_inline = False
+            for ii, ins in enumerate(b.instrs):
+                if ins.op != "call":
+                    continue
+                cname = ins.extra.get("callee")
+                if not cname or cname == caller.name or cname not in inlinable:
+                    continue
+                callee = inlinable[cname]
+                if _inline_call_site(caller, bi, ii, callee, site_id):
+                    site_id += 1
+                    st.inlined += 1
+                    inlined_here += 1
+                    caller_instrs += sum(len(cb.instrs) for cb in callee.blocks)
+                    did_inline = True
+                    break
+            if not did_inline:
+                bi += 1
+
+
+# ======================================================================
+# 10. SROA (Scalar Replacement of Aggregates) cho struct và tagged enum
+# ======================================================================
+
+def _zero_const(ty):
+    if ty is None:
+        return I.Value("const", const=0, type=None)
+    if ty.kind == "bool":
+        return I.const_bool(False)
+    if ty.kind == "float":
+        return I.const_float(0.0, ty)
+    if ty.kind == "str":
+        return I.const_str("")
+    if ty.kind in ("ptr", "func"):
+        return I.const_null(ty)
+    return I.Value("const", const=0, type=ty)
+
+
+def _aggregate_fields(mod: I.Module, ty):
+    """Trả về danh sách [(field_name, field_type), ...] cho struct hoặc tagged enum.
+    Trả về None nếu không phải kiểu tổng hợp có thể tách SROA."""
+    if ty is None:
+        return None
+    if ty.kind in ("struct", "closure"):
+        for s in mod.structs:
+            if s.name == ty.name:
+                if not s.fields:
+                    return None
+                return list(s.fields)
+        return None
+    if ty.kind == "enum":
+        for en in mod.enums:
+            if en.name == ty.name:
+                if not en.is_tagged:
+                    return None
+                fields = [("tag", T.I32)]
+                for vname, _ in en.variants:
+                    for idx, pt in enumerate(en.payloads.get(vname, ())):
+                        fields.append((f"data.{vname}._{idx}", pt))
+                return fields
+        return None
+    return None
+
+
+def _sroa_safe_ident(field_name: str) -> str:
+    return field_name.replace(".", "_")
+
+
+def sroa(mod: I.Module, f: I.Func, st: Stats):
+    """Tách các alloca struct và tagged enum không thoát phạm vi thành các alloca trường rời.
+
+    Khi một alloca struct/tagged-enum ở entry block chỉ được truy cập qua:
+      * `fieldaddr` rồi `load`/`store` (không volatile, không truyền con trỏ đi);
+      * sao chép toàn khối (`v = load src` -> `store dst, v`) giữa các alloca SROA cùng kiểu;
+    pass sẽ thay bằng các alloca con theo từng trường. Sau đó `mem2reg` + `const_fold`
+    + `simplify_cfg` sẽ tự động gấp hằng `tag`, xoá nhánh `match` chết và rút gọn
+    chuỗi `Option::map`/`unwrap_or` về phép tính vô hướng trực tiếp."""
+    if not f.blocks:
+        return
+
+    entry = f.blocks[0]
+    # 1. Thu thập mọi alloca ứng viên ở entry block
+    cand_ty = {}       # alloca_name -> GType (struct hoặc tagged enum)
+    cand_fields = {}   # alloca_name -> dict[field_name, field_type]
+    cand_order = {}    # alloca_name -> list[(field_name, field_type)]
+    for ins in entry.instrs:
+        if ins.op != "alloca" or ins.dst is None or ins.type is None:
+            continue
+        aty = ins.type.elem
+        flist = _aggregate_fields(mod, aty)
+        if not flist:
+            continue
+        nm = ins.dst.name
+        cand_ty[nm] = aty
+        cand_order[nm] = flist
+        cand_fields[nm] = dict(flist)
+
+    if not cand_ty:
+        return
+
+    # 2. Thu thập định nghĩa và cách dùng toàn hàm
+    temp_def = {}      # temp_name -> Instr
+    temp_uses = {}     # temp_name -> list[(Instr, arg_idx, is_term)]
+    all_names = set()
+    for b in f.blocks:
+        for ins in b.instrs:
+            if ins.dst is not None:
+                temp_def[ins.dst.name] = ins
+                all_names.add(ins.dst.name)
+            for k, a in enumerate(ins.args):
+                if isinstance(a, I.Value) and a.kind == "temp":
+                    temp_uses.setdefault(a.name, []).append((ins, k, False))
+                    all_names.add(a.name)
+        if b.term is not None:
+            for k, a in enumerate(b.term.args):
+                if isinstance(a, I.Value) and a.kind == "temp":
+                    temp_uses.setdefault(a.name, []).append((b.term, k, True))
+                    all_names.add(a.name)
+
+    # 3. Kiểm tra điểm bất động (fixed-point) các ứng viên hợp lệ
+    cands = set(cand_ty.keys())
+    changed = True
+    while changed and cands:
+        changed = False
+        drop = set()
+        for nm in cands:
+            aty = cand_ty[nm]
+            fmap = cand_fields[nm]
+            uses = temp_uses.get(nm, [])
+            if not uses:
+                drop.add(nm)
+                continue
+            ok = True
+            for ins, k, is_term in uses:
+                if is_term:
+                    ok = False
+                    break
+                if ins.op == "fieldaddr" and k == 0 and ins.dst is not None:
+                    fname = ins.extra.get("field")
+                    if fname not in fmap:
+                        ok = False
+                        break
+                    if ins.type is None or ins.type.kind != "ptr" or not _same_type(ins.type.elem, fmap[fname]):
+                        ok = False
+                        break
+                    # Mọi lần dùng của kết quả fieldaddr chỉ được là load/store hoặc chuỗi fieldaddr con không thoát
+                    work = [ins.dst.name]
+                    seen_fa = {ins.dst.name}
+                    while work and ok:
+                        cur_fa = work.pop()
+                        for fu, fk, fterm in temp_uses.get(cur_fa, []):
+                            if fterm or fu.extra.get("volatile"):
+                                ok = False
+                                break
+                            if fu.op == "load" and fk == 0:
+                                continue
+                            if fu.op == "store" and fk == 0:
+                                continue
+                            if fu.op == "fieldaddr" and fk == 0 and fu.dst is not None:
+                                if fu.dst.name not in seen_fa:
+                                    seen_fa.add(fu.dst.name)
+                                    work.append(fu.dst.name)
+                                continue
+                            ok = False
+                            break
+                    if not ok:
+                        break
+                elif ins.op == "load" and k == 0 and ins.dst is not None and not ins.extra.get("volatile"):
+                    # load toàn khối: mọi lần dùng phải là store vào một ứng viên SROA cùng kiểu
+                    luses = temp_uses.get(ins.dst.name, [])
+                    for lu, lk, lterm in luses:
+                        if lterm or lu.op != "store" or lk != 1 or lu.extra.get("volatile"):
+                            ok = False
+                            break
+                        dst_v = lu.args[0] if lu.args else None
+                        if not (isinstance(dst_v, I.Value) and dst_v.kind == "temp"
+                                and dst_v.name in cands
+                                and _same_type(cand_ty[dst_v.name], aty)):
+                            ok = False
+                            break
+                    if not ok:
+                        break
+                elif ins.op == "store" and k == 0 and not ins.extra.get("volatile"):
+                    # store toàn khối: giá trị ghi phải đến từ load của một ứng viên SROA cùng kiểu
+                    src_v = ins.args[1] if len(ins.args) > 1 else None
+                    if not (isinstance(src_v, I.Value) and src_v.kind == "temp"):
+                        ok = False
+                        break
+                    sdef = temp_def.get(src_v.name)
+                    if (sdef is None or sdef.op != "load" or sdef.extra.get("volatile")
+                            or not sdef.args or not isinstance(sdef.args[0], I.Value)
+                            or sdef.args[0].kind != "temp"):
+                        ok = False
+                        break
+                    src_alloca = sdef.args[0].name
+                    if src_alloca not in cands or not _same_type(cand_ty[src_alloca], aty):
+                        ok = False
+                        break
+                else:
+                    ok = False
+                    break
+            if not ok:
+                drop.add(nm)
+        if drop:
+            cands -= drop
+            changed = True
+
+    if not cands:
+        return
+
+    # 4. Sinh tên temp duy nhất cho các alloca trường và bản sao toàn khối
+    counter = [0]
+    def fresh(prefix: str, ty) -> I.Value:
+        while True:
+            counter[0] += 1
+            cand = f"sroa_{prefix}_{counter[0]}"
+            if cand not in all_names:
+                all_names.add(cand)
+                return I.temp(cand, ty)
+
+    # Tạo alloca trường cho từng ứng viên SROA
+    field_allocas = {}  # (alloca_name, field_name) -> I.Value(temp, ptr(ftype))
+    new_entry_allocas = []
+    for ins in entry.instrs:
+        if ins.op == "alloca" and ins.dst is not None and ins.dst.name in cands:
+            nm = ins.dst.name
+            for fname, fty in cand_order[nm]:
+                slot = fresh(f"{nm}_{_sroa_safe_ident(fname)}", T.ptr_of(fty))
+                field_allocas[(nm, fname)] = slot
+                new_entry_allocas.append(I.Instr("alloca", dst=slot, args=[], type=T.ptr_of(fty)))
+
+    # Bản đồ thay thế: fieldaddr_temp -> field_alloca_val
+    fa_replace = {}
+    for b in f.blocks:
+        for ins in b.instrs:
+            if (ins.op == "fieldaddr" and ins.dst is not None
+                    and ins.args and isinstance(ins.args[0], I.Value)
+                    and ins.args[0].kind == "temp" and ins.args[0].name in cands):
+                fa_replace[ins.dst.name] = field_allocas[(ins.args[0].name, ins.extra["field"])]
+
+    # Bản đồ load toàn khối: load_temp -> dict[field_name, loaded_field_val]
+    load_field_vals = {}
+
+    # 5. Viết lại lệnh trong từng block
+    for bi, b in enumerate(f.blocks):
+        out = []
+        if bi == 0:
+            out.extend(new_entry_allocas)
+        for ins in b.instrs:
+            # Xoá alloca tổng hợp cũ
+            if ins.op == "alloca" and ins.dst is not None and ins.dst.name in cands:
+                st.sroa += 1
+                continue
+            # Xoá fieldaddr của alloca tổng hợp cũ (đã map sang field_allocas)
+            if ins.op == "fieldaddr" and ins.dst is not None and ins.dst.name in fa_replace:
+                st.sroa += 1
+                continue
+            # Thay load toàn khối bằng chuỗi load từng trường tại đúng vị trí load
+            if (ins.op == "load" and ins.dst is not None
+                    and ins.args and isinstance(ins.args[0], I.Value)
+                    and ins.args[0].kind == "temp" and ins.args[0].name in cands):
+                src_nm = ins.args[0].name
+                fvals = {}
+                for fname, fty in cand_order[src_nm]:
+                    slot = field_allocas[(src_nm, fname)]
+                    lv = fresh(f"{ins.dst.name}_{_sroa_safe_ident(fname)}", fty)
+                    out.append(I.Instr("load", dst=lv, args=[slot], type=fty,
+                                       line=ins.line, col=ins.col))
+                    fvals[fname] = lv
+                load_field_vals[ins.dst.name] = fvals
+                st.sroa += 1
+                continue
+            # Thay store toàn khối bằng chuỗi store từng trường
+            if (ins.op == "store" and len(ins.args) >= 2
+                    and isinstance(ins.args[0], I.Value) and ins.args[0].kind == "temp"
+                    and ins.args[0].name in cands):
+                dst_nm = ins.args[0].name
+                src_tmp = ins.args[1].name
+                fvals = load_field_vals[src_tmp]
+                for fname, fty in cand_order[dst_nm]:
+                    slot = field_allocas[(dst_nm, fname)]
+                    out.append(I.Instr("store", dst=None, args=[slot, fvals[fname]],
+                                       line=ins.line, col=ins.col))
+                st.sroa += 1
+                continue
+            # Thay toán hạng là kết quả fieldaddr bằng alloca trường tương ứng
+            if ins.args:
+                for k, a in enumerate(ins.args):
+                    if isinstance(a, I.Value) and a.kind == "temp" and a.name in fa_replace:
+                        ins.args[k] = fa_replace[a.name]
+            out.append(ins)
+        b.instrs = out
