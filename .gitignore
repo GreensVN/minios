@@ -2,6 +2,8 @@
 TreeOS/build/
 TreeOS/output/
 TreeOS/iso/
+MiniOS-G/build/
+MiniOS-G/output/
 *.o
 *.bin
 *.img
