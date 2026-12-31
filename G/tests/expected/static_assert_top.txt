@@ -1,0 +1,1 @@
+top_static_assert OK
