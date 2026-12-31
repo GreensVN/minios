@@ -1,1 +1,1 @@
-lỗi kiểu/ngữ nghĩa: 'str.upper()' cấp phát chuỗi mới trên heap nên không dùng được ở chế độ '--freestanding'
+lỗi kiểu/ngữ nghĩa: 'str.upper()' cấp phát chuỗi mới trên heap nên không dùng được ở chế độ '--freestanding' — các method CHỈ ĐỌC (len, at, eq, contains, starts_with, ends_with, index_of, count, is_empty, to_int, to_float) vẫn dùng được
