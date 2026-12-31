@@ -566,6 +566,30 @@ let x = a +
 
 Một nền tảng vững để mở rộng tiếp. 🚀
 
+## Mới trong 0.28.0 — 🏁 Hoàn tất Giai đoạn C: G-IR làm mặc định & gỡ bỏ `codegen.py`
+
+- **Chuyển mặc định sang đường G-IR → C (`backend_c_ir.py`)**: `CIRBackend` trở thành backend `"c"` duy nhất (giữ bí danh `"c-ir"` để tương thích ngược). Xóa bỏ hoàn toàn đường AST→C cũ (`compiler/codegen.py`, 2.490 dòng) và lớp `AstBackend` trong `compiler/backend.py`.
+- **Cắt sạch phụ thuộc ngược & hợp nhất frontend**:
+  - Tách `SPEC_MAP` và `apply_fmt_flags` sang `compiler/fmt_spec.py`; chuyển `_RUNTIME_DEFINED` về `backend_c_ir.py`; cập nhật `irgen.py` và `tests/test_layout.py` dùng trực tiếp đường G-IR.
+  - Hợp nhất frontend thành `check_program()` trong `compiler/driver.py` (chạy đầy đủ `Checker` → `memcheck` → in/chặn cảnh báo theo `-w`/`-W` cho mọi backend) và sửa thứ tự rẽ nhánh để `--interp`, `--emit-ir`, `--verify-ir`, `--check` chạy trước tầng sinh mã.
+- **Dọn 11 thuộc tính động thừa trong `compiler/checker.py`**: gỡ 8 thuộc tính chỉ còn `codegen.py` đọc hoặc đã chết (`enum_tables`, `var_type`, `result_type`, `result_struct`, `by_ref_elem`, `widen_i64`, `widen_signed`, `auto_deref`) và đổi 3 thuộc tính vòng `for-in` (`iter_kind`, `elem_type`, `by_ref`/`by_ref_deref`) sang biến cục bộ.
+- **Sửa lỗi & khử toàn bộ cảnh báo C (`-Wall`) trong `backend_c_ir.py`**:
+  - Sửa `signature()` và `alloca` cho tham số/biến kiểu con trỏ tới mảng (`*[N]T` → `T (*p)[N]`, sửa lỗi segfault trên `ptr_decl --opt-ir`).
+  - Bọc kiểm tra `divzero` trong `#ifndef G_NO_CHECKS` để tôn trọng cờ `--no-checks`.
+  - Chỉ phát nhãn block có lệnh nhảy tới, đổi hàm trợ giúp sinh tự động sang `static inline`, ép kiểu chuẩn cho `printf`/`snprintf`, `(void*)` cho `free`, `(char*)` cho `elemaddr` trên `str`, bỏ `= {0}` trên struct rỗng, và phân rã `(*arg)` khi truyền `*[N]T` vào tham số `[]T`.
+- **Cập nhật `tests/run_backend_diff.sh`**: chuyển sang so khớp đầu ra giữa mặc định `c` (G-IR chưa tối ưu) và `c --opt-ir` (106/106 khớp, 0 khác).
+- **Bộ kiểm thử**: `run_tests.sh` **248/248 pass** (0 cảnh báo C) · `backend-diff` **106/106** · `panic` **4/4** · `target` **21/21** · `ir` **102/102** · `opt-diff` **96/96** · `interp-diff` **96/97** · `test_layout.py` **11/11** · `test_ir.py` **25/25**.
+
+## Mới trong 0.27.0 — 🛠️ Sửa lỗi trình tối ưu IR & nâng cấp trình thông dịch tham chiếu
+
+- **Sửa lỗi `iropt.py` (`_same_type`)**: trước đây `_same_type` chỉ so sánh `kind/name/bits/signed` mà bỏ qua kiểu phần tử `elem` và kích thước mảng `n`, khiến pass `copy_prop` xóa nhầm lệnh ép kiểu con trỏ (`*i32` → `*u8`). Nay kiểm tra đệ quy đầy đủ `elem`, `n` và `mutable_slice`.
+- **Sửa toàn bộ 8 lỗi sai khác trong trình thông dịch G-IR (`interp.py`)**:
+  - Mảng toàn cục được bố cục phẳng giống mảng cục bộ thay vì bọc trong `Cell(1)`.
+  - Tham số mảng động (`[]T` có `n='dyn'`) được lưu/giải tham chiếu con trỏ đúng trong `store` và `elemaddr`.
+  - Sao chép sâu trường mảng tại chỗ trong `StructVal.copy()` (giữ ngữ nghĩa giá trị của G).
+  - Hỗ trợ `elemaddr` trực tiếp trên chuỗi (`_StrBytePtr`), `makeslice` trên trường mảng của struct (`_FieldPtr`), và ép kiểu con trỏ sang `*u8`/`*i8` theo từng byte little-endian (`_ByteViewPtr`).
+- **Mở rộng trình thông dịch lên 96/97 ca khớp C (0 khác biệt)**: bổ sung mô phỏng hàm toán học (`sqrt`, `cbrt`, `round` chuẩn C...), chuỗi ASCII (`g_str_upper`/`g_str_lower`/`g_substr`/`g_str_index_i`/`g_str_count_i`/`g_int_to_str`/`g_parse_int`/`g_parse_float`), định dạng (`g_fmt1`/`g_center`), bộ nhớ (`memcpy`/`memmove`/`memset`/`memcmp`/`vol_read`/`vol_write`), `rdtsc`, `g_read_int`, và khung test (`check_*`/`assert_*`/`test_summary`).
+
 ## Mới trong 0.26.0 — 🔌 FFI phổ quát & G-Ext
 
 Xem [`docs/FFI.md`](docs/FFI.md).
@@ -611,8 +635,8 @@ Xem [`docs/FFI.md`](docs/FFI.md).
   (`tests/run_llvm_diff.sh`). 53 ca còn lại bị **TỪ CHỐI tường minh** (intrinsic
   in ấn/format phức tạp, `asm`) — không ca nào sinh mã sai.
 - ⚙️ Đây là **lợi tức của Giai đoạn A/B**: backend dịch ~30 opcode IR và **không
-  biết gì** về cú pháp G, generic, trait hay `try`. Sinh LLVM IR dạng **văn bản**
-  (không dùng API builder) nên xem được bằng mắt và không khoá vào một phiên bản
+  biết gì** về cú pháp G, generic, trait hay `try`. Sinh LLVM IR dạng **văn
+  bản** (không dùng API builder) nên xem được bằng mắt và không khoá vào một phiên bản
   API llvmlite.
 - 🐛 **Lỗi tìm ra khi dựng backend** (đều là lỗi dịch, đã sửa):
   - `store <ô mảng>, <con trỏ mảng>` cất con trỏ vào chỗ đáng lẽ là mảng →
