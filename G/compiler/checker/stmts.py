@@ -426,7 +426,7 @@ class StmtsMixin:
             self.check_assign(st)
         elif isinstance(st, A.Break):
             if self.loop_depth == 0:
-                self.err("'break' nằm ngoài vng lặp", st)
+                self.err("'break' nằm ngoài vòng lặp", st)
         elif isinstance(st, A.Continue):
             if self.loop_depth == 0:
                 self.err("'continue' nằm ngoài vòng lặp", st)
