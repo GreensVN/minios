@@ -64,7 +64,7 @@ ALL_CAPS = {
 class Target:
     """Một bộ ba kiến trúc/HĐH/ABI cùng tập năng lực của nó."""
     name: str
-    arch: str                       # x86_64 | aarch64 | riscv64 | wasm32
+    arch: str                       # x86_64 | x86_32 | aarch64 | riscv64 | wasm32
     os: str = "linux"               # linux | none (bare metal) | ...
     ptr_bits: int = 64
     caps: frozenset = field(default_factory=frozenset)
@@ -106,6 +106,8 @@ TARGETS = {
                            "x86_64-linux-gnu"),
     "x86_64-none": Target("x86_64-none", "x86_64", "none", 64, _X86_CAPS,
                           "x86_64-elf"),
+    "x86_32-none": Target("x86_32-none", "x86_32", "none", 32, _X86_CAPS,
+                          "i686-elf"),
     "aarch64-linux": Target("aarch64-linux", "aarch64", "linux", 64,
                             _AARCH64_CAPS, "aarch64-linux-gnu"),
     "aarch64-none": Target("aarch64-none", "aarch64", "none", 64,
@@ -189,6 +191,8 @@ def get(name) -> Target:
     alias = {
         "x86_64": "x86_64-linux", "amd64": "x86_64-linux",
         "x64": "x86_64-linux",
+        "x86_32": "x86_32-none", "i386": "x86_32-none",
+        "i686": "x86_32-none", "i686-elf": "x86_32-none",
         "aarch64": "aarch64-linux", "arm64": "aarch64-linux",
         "riscv64": "riscv64-linux", "rv64": "riscv64-linux",
         "wasm": "wasm32",
