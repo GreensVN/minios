@@ -90,8 +90,27 @@ class Lexer:
     # Token cuối có thể kết thúc một câu lệnh? (quy tắc chèn ';' kiểu Go)
     _STMT_END_KW = {"true", "false", "null", "break", "continue", "return"}
 
+    def _next_is_dot_chain(self) -> bool:
+        """Trả về True nếu token tiếp theo sau khoảng trắng/xuống dòng là dấu '.' đơn
+        (cho phép chuỗi gọi method nhiều dòng: `opt\n  .map(...)\n  .unwrap_or(0)`)."""
+        j = self.i
+        n = len(self.src)
+        while j < n:
+            ch = self.src[j]
+            if ch in " \t\r\n":
+                j += 1
+                continue
+            if ch == "/" and j + 1 < n and self.src[j + 1] == "/":
+                while j < n and self.src[j] != "\n":
+                    j += 1
+                continue
+            return ch == "." and not (j + 1 < n and self.src[j + 1] == ".")
+        return False
+
     def _auto_semi(self):
         if not self.tokens or self.depth > 0:
+            return
+        if self._next_is_dot_chain():
             return
         last = self.tokens[-1]
         eligible = (
