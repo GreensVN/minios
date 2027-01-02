@@ -40,7 +40,15 @@
  * cụ thể do codegen sinh: '*(volatile T*)p'. (Xem builtin vol_read/vol_write.) */
 
 /* ---- Thao tác bit an toàn (bao bọc __builtin_*; UB-trên-0 được xử lý) ---- */
-G_INL int g_popcount(uint64_t x) { return __builtin_popcountll(x); }
+G_INL int g_popcount32(uint32_t x) {
+    x = x - ((x >> 1) & 0x55555555u);
+    x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
+    x = (x + (x >> 4)) & 0x0F0F0F0Fu;
+    return (int)((x * 0x01010101u) >> 24);
+}
+G_INL int g_popcount(uint64_t x) {
+    return g_popcount32((uint32_t)x) + g_popcount32((uint32_t)(x >> 32));
+}
 G_INL int g_clz(uint64_t x) { return x ? __builtin_clzll(x) : 64; }
 G_INL int g_ctz(uint64_t x) { return x ? __builtin_ctzll(x) : 64; }
 G_INL uint16_t g_bswap16(uint16_t x) { return __builtin_bswap16(x); }
