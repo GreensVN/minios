@@ -103,11 +103,31 @@ class FormatMixin:
         else:
             ok = self.emit_val(self._CMP_OPS[suffix], [va, vb], ty=T.BOOL,
                                node=e, hint="ac")
+        # Lưu va/vb vào biến tạm nội bộ để _expand_value KHÔNG đánh giá lại a/b lần 2
+        # (tránh gọi hàm có tác dụng phụ như iterator.next() hai lần trong assert_eq/check_eq).
+        def _bind_once(expr, val, tag):
+            if isinstance(expr, (A.IntLit, A.FloatLit, A.StrLit, A.CharLit, A.BoolLit, A.NullLit)):
+                return expr
+            t_gt = self.gtype(expr)
+            slot = self.emit_val("alloca", [], ty=T.GType("ptr", elem=t_gt),
+                                 node=e, hint=tag)
+            if t_gt.kind == "array":
+                self.emit("memcpy", [slot, val], node=e)
+            else:
+                self.emit("store", [slot, val], node=e)
+            tmp_name = f"__g_{tag}_{slot.name}"
+            self.scopes[-1][tmp_name] = (slot, t_gt)
+            ref = A.Ident(tmp_name, e.line, e.col)
+            ref.gtype = t_gt
+            return ref
+
+        a_ref = _bind_once(a, va, "cmpl")
+        b_ref = _bind_once(b, vb, "cmpr")
         # chuỗi mô tả hai vế (dựng bằng chính bộ bung của print)
         lout, largs = [], []
         rout, rargs = [], []
-        self._expand_value(gt, a, lout, largs, 0)
-        self._expand_value(gt, b, rout, rargs, 0)
+        self._expand_value(gt, a_ref, lout, largs, 0)
+        self._expand_value(gt, b_ref, rout, rargs, 0)
         name = (self.gen_expr(e.args[2]) if len(e.args) > 2
                 else I.const_str(fname))
         fmt = ("".join(lout), "".join(rout))

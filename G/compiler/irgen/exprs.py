@@ -576,8 +576,9 @@ class ExprsMixin:
     def gen_struct_lit(self, e, ty):
         addr = self.emit_val("alloca", [], ty=T.GType("ptr", elem=ty),
                              node=e, hint="sl")
+        field_map = dict(self.structs.get(ty.name, ()))
         for fname, fval in e.fields:
-            fty = self.gtype(fval)
+            fty = field_map.get(fname) or self.gtype(fval)
             slot = self.emit_val("fieldaddr",
                                  [addr, I.Value("const", const=fname, type=T.STR)],
                                  ty=T.GType("ptr", elem=fty), node=e, hint="fa",

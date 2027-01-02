@@ -190,6 +190,8 @@ class DeclsMixin:
         for it in self.prog.items:
             self.cur_file = getattr(it, "src_file", None)
             if isinstance(it, A.StructDef):
+                if getattr(it, "_registered", False):
+                    continue
                 for f in it.fields:
                     if f.name in self.structs[it.name]:
                         self.err(

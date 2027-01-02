@@ -372,6 +372,7 @@ class TypeSysMixin:
             f_env = A.Param("__env", self._gtype_to_syntax(void_ptr))
             sdef = A.StructDef(cname, [f_fn, f_env])
             sdef.src_file = self.cur_src_file
+            sdef._registered = True
             self.structs[cname] = {"__fn": fn_field_gt, "__env": void_ptr}
             self.struct_order[cname] = ["__fn", "__env"]
             self.type_names.add(cname)

@@ -33,7 +33,7 @@ BOOT_BIN := $(BUILD)/bootloader.bin
 
 ASM_OBJS     := $(BUILD)/entry.o $(BUILD)/interrupts.o
 ASM_BINDINGS := kernel/asm_bindings.g
-G_MODS   := vga serial gdt pic_pit idt main
+G_MODS   := vga serial gdt pic_pit idt kmem main
 G_OBJS   := $(addprefix $(BUILD)/,$(addsuffix .o,$(G_MODS)))
 OBJS     := $(ASM_OBJS) $(G_OBJS)
 
@@ -100,6 +100,12 @@ test: $(DISK_IMAGE)
 	@$(NM) -g $(KERNEL_ELF) | grep -q " T isr_handler$$" && printf "[ok  ] symbol isr_handler\n" || { printf "[fail] missing isr_handler\n"; exit 1; }
 	@$(NM) -g $(KERNEL_ELF) | grep -q " T irq_handler$$" && printf "[ok  ] symbol irq_handler\n" || { printf "[fail] missing irq_handler\n"; exit 1; }
 	@$(NM) -g $(KERNEL_ELF) | grep -q " T syscall_handler$$" && printf "[ok  ] symbol syscall_handler\n" || { printf "[fail] missing syscall_handler\n"; exit 1; }
+	@$(NM) -g $(KERNEL_ELF) | grep -q " T kmem_init$$" && printf "[ok  ] symbol kmem_init\n" || { printf "[fail] missing kmem_init\n"; exit 1; }
+	@$(NM) -g $(KERNEL_ELF) | grep -q " T kmem_alloc$$" && printf "[ok  ] symbol kmem_alloc\n" || { printf "[fail] missing kmem_alloc\n"; exit 1; }
+	@$(NM) -g $(KERNEL_ELF) | grep -q " T kmem_alloc_count$$" && printf "[ok  ] symbol kmem_alloc_count\n" || { printf "[fail] missing kmem_alloc_count\n"; exit 1; }
+	@$(NM) -g $(KERNEL_ELF) | grep -q " T kmem_is_locked$$" && printf "[ok  ] symbol kmem_is_locked\n" || { printf "[fail] missing kmem_is_locked\n"; exit 1; }
+	@$(NM) -g $(KERNEL_ELF) | grep -q " T kmem_alloc_frame$$" && printf "[ok  ] symbol kmem_alloc_frame\n" || { printf "[fail] missing kmem_alloc_frame\n"; exit 1; }
+	@$(NM) -g $(KERNEL_ELF) | grep -q " T kmem_free_frame$$" && printf "[ok  ] symbol kmem_free_frame\n" || { printf "[fail] missing kmem_free_frame\n"; exit 1; }
 
 run: $(DISK_IMAGE)
 	$(QEMU) -drive file=$(DISK_IMAGE),format=raw $(QEMUFLAGS)

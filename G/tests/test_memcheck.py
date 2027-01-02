@@ -287,5 +287,125 @@ fn main() -> int {
         self.assertEqual(warns, [])
 
 
+
+    # ---- 5. Stack-escape analysis (W0205 — G v0.38.0 Chặng 1) ----
+    def test_stack_escape_return_local_ptr(self):
+        warns = analyze("""
+fn bad() -> *int {
+    let x = 42
+    let p = &x
+    return p
+}
+""")
+        self.assertTrue(any("stack-escape" in w for w in warns), warns)
+
+    def test_stack_escape_return_local_slice(self):
+        warns = analyze("""
+fn bad() -> slice<int> {
+    let a: [4]int = [1, 2, 3, 4]
+    return a[0..4]
+}
+""")
+        self.assertTrue(any("stack-escape" in w and "slice" in w for w in warns), warns)
+
+    def test_stack_escape_return_fixedvec_of_local_array(self):
+        warns = analyze("""
+import "core/mem"
+fn bad() -> FixedVec<int> {
+    let mut buf: [4]int = [0; 4]
+    let v = FixedVec<int>::from_slice(buf[0..4])
+    return v
+}
+""")
+        self.assertTrue(any("stack-escape" in w for w in warns), warns)
+
+    def test_stack_escape_store_to_global_and_out_param(self):
+        warns = analyze("""
+let mut G_PTR: *int = null as *int
+fn bad_global() {
+    let x = 10
+    G_PTR = &x
+}
+fn bad_out(out: **int) {
+    let y = 20
+    *out = &y
+}
+""")
+        esc = [w for w in warns if "stack-escape" in w]
+        self.assertGreaterEqual(len(esc), 2, warns)
+
+    def test_stack_escape_no_false_positive_local_use(self):
+        warns = analyze("""
+import "core/mem"
+fn sum_buf(s: slice<int>) -> int {
+    let mut t = 0
+    let mut i: usize = 0
+    while i < len(s) {
+        t += s[i]
+        i += 1
+    }
+    return t
+}
+fn good() -> int {
+    let mut buf: [4]int = [1, 2, 3, 4]
+    let mut v = FixedVec<int>::from_slice(buf[0..4])
+    let _ = v.push(10)
+    let _ = v.push(20)
+    let s = v.as_slice()
+    return sum_buf(s)
+}
+""")
+        esc = [w for w in warns if "stack-escape" in w]
+        self.assertEqual(esc, [], warns)
+
+
+
+    def test_stack_escape_closure_to_global_and_out_param(self):
+        warns = analyze("""
+let mut G_CB: Fn(int) -> int = |a: int| -> int { return a; };
+fn install_bad() {
+    let x = 42;
+    G_CB = |a: int| -> int { return x + a; };
+}
+fn fill_bad(out: *Fn(int) -> int) {
+    let y = 7;
+    *out = |a: int| -> int { return y + a; };
+}
+fn install_ok() {
+    G_CB = |a: int| -> int { return a * 2; };
+}
+fn main() -> int { return 0; }
+""")
+        w205 = [w for w in warns if "stack-escape" in w]
+        self.assertEqual(len(w205), 2, f"Kỳ vọng đúng 2 cảnh báo W0205 (global + out_param, không báo install_ok): {warns}")
+        self.assertTrue(all("closure" in m for m in w205), w205)
+
+    def test_stack_escape_allocator_method_chain_and_global_no_fp(self):
+        warns = analyze("""
+import "core/mem"
+
+let mut G_ARENA: [64]u8 = [0 as u8; 64];
+let mut G_BUMP: BumpAllocator = BumpAllocator { base: null as *u8, cap: 0, offset: 0, allocs: 0 };
+
+fn safe_global_alloc() -> *u8 {
+    G_BUMP = BumpAllocator::from_raw(&G_ARENA[0], 64 as usize);
+    let r = G_BUMP.alloc_bytes(16 as usize, 8 as usize);
+    return r.unwrap();
+}
+
+fn bad_stack_alloc() -> *u8 {
+    let mut local_buf: [64]u8 = [0 as u8; 64];
+    let mut b = BumpAllocator::from_slice(local_buf[0..64]);
+    let r = b.alloc_bytes(16 as usize, 8 as usize);
+    return r.unwrap();
+}
+
+fn main() -> int { return 0; }
+""")
+        w205 = [w for w in warns if "stack-escape" in w]
+        self.assertEqual(len(w205), 1, f"Chỉ bad_stack_alloc được cảnh báo W0205 (safe_global_alloc không báo giả): {warns}")
+        self.assertIn("local_buf", w205[0])
+
+
 if __name__ == "__main__":
     unittest.main()

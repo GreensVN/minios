@@ -87,6 +87,102 @@ impl<T> Option<T> {
             None => Result<T, E>::Err(err),
         };
     }
+
+    fn ok_or_else<E>(self, f: Fn() -> E) -> Result<T, E> {
+        return match self {
+            Some(v) => Result<T, E>::Ok(v),
+            None => Result<T, E>::Err(f()),
+        };
+    }
+
+    fn or(self, fallback: Option<T>) -> Option<T> {
+        return match self {
+            Some(v) => Option<T>::Some(v),
+            None => fallback,
+        };
+    }
+
+    fn or_else(self, f: Fn() -> Option<T>) -> Option<T> {
+        return match self {
+            Some(v) => Option<T>::Some(v),
+            None => f(),
+        };
+    }
+
+    fn and<U>(self, other: Option<U>) -> Option<U> {
+        return match self {
+            Some(_) => other,
+            None => Option<U>::None,
+        };
+    }
+
+    fn xor(self, other: Option<T>) -> Option<T> {
+        return match self {
+            Some(a) => match other {
+                Some(_) => Option<T>::None,
+                None => Option<T>::Some(a),
+            },
+            None => other,
+        };
+    }
+
+    fn map_or<U>(self, default_val: U, f: Fn(T) -> U) -> U {
+        return match self {
+            Some(v) => f(v),
+            None => default_val,
+        };
+    }
+
+    fn map_or_else<U>(self, default_fn: Fn() -> U, f: Fn(T) -> U) -> U {
+        return match self {
+            Some(v) => f(v),
+            None => default_fn(),
+        };
+    }
+
+    fn is_some_and(self, pred: Fn(T) -> bool) -> bool {
+        return match self {
+            Some(v) => pred(v),
+            None => false,
+        };
+    }
+
+    fn inspect(self, f: Fn(T) -> void) -> Option<T> {
+        match self {
+            Some(v) => {
+                f(v);
+                return Option<T>::Some(v);
+            }
+            None => {
+                return Option<T>::None;
+            }
+        }
+    }
+}
+
+pub fn option_some<T>(v: T) -> Option<T> {
+    return Option<T>::Some(v);
+}
+
+pub fn option_none<T>() -> Option<T> {
+    return Option<T>::None;
+}
+
+pub fn option_flatten<T>(opt: Option<Option<T> >) -> Option<T> {
+    return match opt {
+        Some(inner) => inner,
+        None => Option<T>::None,
+    };
+}
+
+pub fn option_zip_with<A, B, C>(a: Option<A>, b: Option<B>, f: Fn(A, B) -> C) -> Option<C> {
+    return match a {
+        Some(va) => match b {
+            Some(vb) => Option<C>::Some(f(va, vb)),
+            None => Option<C>::None,
+        },
+        None => Option<C>::None,
+    };
 }
 
 pub enum Result<T, E> {
@@ -200,5 +296,78 @@ impl<T, E> Result<T, E> {
             Ok(_) => Option<E>::None,
             Err(e) => Option<E>::Some(e),
         };
+    }
+
+    fn or(self, fallback: Result<T, E>) -> Result<T, E> {
+        return match self {
+            Ok(v) => Result<T, E>::Ok(v),
+            Err(_) => fallback,
+        };
+    }
+
+    fn or_else<F>(self, f: Fn(E) -> Result<T, F>) -> Result<T, F> {
+        return match self {
+            Ok(v) => Result<T, F>::Ok(v),
+            Err(e) => f(e),
+        };
+    }
+
+    fn and<U>(self, other: Result<U, E>) -> Result<U, E> {
+        return match self {
+            Ok(_) => other,
+            Err(e) => Result<U, E>::Err(e),
+        };
+    }
+
+    fn map_or<U>(self, default_val: U, f: Fn(T) -> U) -> U {
+        return match self {
+            Ok(v) => f(v),
+            Err(_) => default_val,
+        };
+    }
+
+    fn map_or_else<U>(self, default_fn: Fn(E) -> U, f: Fn(T) -> U) -> U {
+        return match self {
+            Ok(v) => f(v),
+            Err(e) => default_fn(e),
+        };
+    }
+
+    fn is_ok_and(self, pred: Fn(T) -> bool) -> bool {
+        return match self {
+            Ok(v) => pred(v),
+            Err(_) => false,
+        };
+    }
+
+    fn is_err_and(self, pred: Fn(E) -> bool) -> bool {
+        return match self {
+            Ok(_) => false,
+            Err(e) => pred(e),
+        };
+    }
+
+    fn inspect(self, f: Fn(T) -> void) -> Result<T, E> {
+        match self {
+            Ok(v) => {
+                f(v);
+                return Result<T, E>::Ok(v);
+            }
+            Err(e) => {
+                return Result<T, E>::Err(e);
+            }
+        }
+    }
+
+    fn inspect_err(self, f: Fn(E) -> void) -> Result<T, E> {
+        match self {
+            Ok(v) => {
+                return Result<T, E>::Ok(v);
+            }
+            Err(e) => {
+                f(e);
+                return Result<T, E>::Err(e);
+            }
+        }
     }
 }

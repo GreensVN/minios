@@ -16,7 +16,7 @@ from .checker import Checker, CheckError, CheckErrors
 from . import ast_nodes as A
 from .diag import Diagnostic, Span, render_text as _render_diag_text
 
-VERSION = "0.36.0"
+VERSION = "0.42.0"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)

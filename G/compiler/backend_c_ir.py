@@ -469,7 +469,7 @@ class CIRBackend(IRBackend):
         def _val_deps(ty):
             if ty is None:
                 return ()
-            if ty.kind in ("struct", "enum") and ty.name in by_name:
+            if ty.kind in ("struct", "enum", "closure") and ty.name in by_name:
                 return (ty.name,)
             if ty.kind == "array" and isinstance(ty.n, int):
                 return _val_deps(ty.elem)
@@ -500,7 +500,7 @@ class CIRBackend(IRBackend):
             return f"(memcmp(&({l}), &({r}), sizeof({l})) == 0)"
         if ty.kind == "slice":
             return f"(({l}).ptr == ({r}).ptr && ({l}).len == ({r}).len)"
-        if ty.kind == "struct":
+        if ty.kind in ("struct", "closure"):
             return f"_g_eq_{self.cn(ty.name)}({l}, {r})"
         if ty.kind == "enum" and ty.name in getattr(self, "_tagged_enums", ()):
             return f"_g_eq_{self.cn(ty.name)}({l}, {r})"
@@ -1138,8 +1138,10 @@ class CIRBackend(IRBackend):
             bits = ins.extra.get("bits", 32)
             w64 = bits > 32
             if name == "popcount":
-                fn = "__builtin_popcountll" if w64 else "__builtin_popcount"
-                self.w(f"{d} = (int){fn}((unsigned long long)({a[0]}));")
+                if w64:
+                    self.w(f"{d} = g_popcount((uint64_t)({a[0]}));")
+                else:
+                    self.w(f"{d} = g_popcount32((uint32_t)({a[0]}));")
             elif name in ("clz", "ctz"):
                 # clz/ctz KHÔNG xác định với 0 trong C -> trả bề rộng kiểu.
                 # CHỈ 'clz' cần trừ phần bù khi kiểu hẹp hơn ô mà builtin dùng

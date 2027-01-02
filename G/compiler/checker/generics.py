@@ -476,6 +476,7 @@ class GenericsMixin:
                 ty.slice_mut = rep.slice_mut
             if getattr(rep, "is_fn", False):
                 ty.is_fn = True
+                ty.is_closure = getattr(rep, "is_closure", False)
                 ty.fn_params = rep.fn_params
                 ty.fn_ret = rep.fn_ret
             ty.resolved = None
@@ -589,8 +590,7 @@ class GenericsMixin:
                      f"có thể generic đang đệ quy vô hạn trên kiểu", node)
             return None
         if self._mono_depth > 16:
-            self.err("generic lồng quá sâu (có thể đệ quy vô hạn trên kiểu)",
-                     node)
+            self.err("generic lồng quá sâu (có thể đệ quy vô hạn trên kiểu)", node)
             return None
         if not self._check_bounds(tmpl, targs, node):
             return None
@@ -630,8 +630,35 @@ class GenericsMixin:
 
     @staticmethod
     def _gtype_to_syntax(gt):
-        """GType -> A.Type để thay vào khuôn. Dùng 'resolved' nên không phải
-        dịch ngược tên kiểu (điểm dễ sai)."""
+        """GType -> A.Type đầy đủ (hỗ trợ ptr, slice, array, fn/closure, named)
+        để _subst_type_inplace hoạt động chính xác ngay cả khi xoá t.resolved."""
+        if gt is None:
+            return A.Type("void")
+        if gt.kind == "ptr" and gt.elem is not None:
+            t = GenericsMixin._gtype_to_syntax(gt.elem)
+            t.ptr += 1
+            t.resolved = gt
+            return t
+        if gt.kind == "slice" and gt.elem is not None:
+            se = GenericsMixin._gtype_to_syntax(gt.elem)
+            t = A.Type("slice", slice_elem=se, slice_mut=bool(gt.mutable))
+            t.resolved = gt
+            return t
+        if gt.kind == "array" and gt.elem is not None:
+            t = GenericsMixin._gtype_to_syntax(gt.elem)
+            n = gt.n if isinstance(gt.n, int) else 0
+            dims = [n] + list(t.dims or [])
+            t.dims = dims
+            t.array = dims[0]
+            t.resolved = gt
+            return t
+        if gt.kind in ("fn", "closure"):
+            ps = [GenericsMixin._gtype_to_syntax(p) for p in (gt.params or ())]
+            rt = GenericsMixin._gtype_to_syntax(gt.ret)
+            t = A.Type("fn", is_fn=True, is_closure=(gt.kind == "closure"),
+                       fn_params=ps, fn_ret=rt)
+            t.resolved = gt
+            return t
         t = A.Type(gt.name or gt.kind)
         t.resolved = gt
         return t

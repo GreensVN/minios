@@ -48,6 +48,7 @@ class DocumentIndexBase:
         self.doc_symbols = []    # list[dict] LSP DocumentSymbol cho tệp hiện tại
         self.fn_sigs = {}        # name -> SignatureRecord
         self.method_sigs = {}    # (struct_name, method_name) -> SignatureRecord
+        self.inlay_hints = []    # list[(line1, var_name, type_str)] cho let suy luận kiểu
 
     @classmethod
     def build(cls, prog: A.Program, tmp_ap: str, real_path: str) -> "DocumentIndex":
@@ -375,6 +376,10 @@ class DocumentIndexBase:
                             st.name, "var", f"{kw} {st.name}: {tstr}",
                             fpath, st.line, st.col, gtype=tstr
                         ))
+                        if (st.type is None and st.name and st.name != "_"
+                                and tstr and tstr not in ("void", "?", "unknown", "<unknown>")
+                                and not tstr.startswith("__")):
+                            idx.inlay_hints.append((st.line, st.name, tstr))
                         _walk_expr(st.value)
                     elif isinstance(st, A.For):
                         scope.locals.append(SymbolInfo(
@@ -508,6 +513,45 @@ class DocumentIndexBase:
             },
         }
 
+
+
+    def inlay_hints_for_range(self, text: str, rng: dict = None) -> list:
+        """Trả về danh sách LSP 3.17 InlayHint (kiểu suy luận cho biến `let`) trong vùng `rng`."""
+        lines = (text or "").splitlines()
+        start_l = 0
+        end_l = len(lines)
+        if isinstance(rng, dict):
+            st = rng.get("start") or {}
+            en = rng.get("end") or {}
+            start_l = int(st.get("line", 0))
+            end_l = int(en.get("line", len(lines)))
+        hints = []
+        seen = set()
+        for line1, vname, tstr in self.inlay_hints:
+            if not line1 or line1 < 1 or line1 > len(lines):
+                continue
+            line0 = line1 - 1
+            if line0 < start_l or line0 > end_l:
+                continue
+            src_line = lines[line0]
+            # Tìm vị trí kết thúc tên biến sau từ khóa let / let mut / const
+            import re as _re
+            m = _re.search(rf"\b(?:let\s+(?:mut\s+)?|const\s+)({_re.escape(vname)})\b", src_line)
+            if not m:
+                continue
+            end_col0 = m.end(1)
+            key = (line0, end_col0)
+            if key in seen:
+                continue
+            seen.add(key)
+            hints.append({
+                "position": {"line": line0, "character": end_col0},
+                "label": f": {tstr}",
+                "kind": 1,  # InlayHintKind.Type
+                "paddingLeft": False,
+                "paddingRight": False,
+            })
+        return hints
 
 
 class DocumentIndex(

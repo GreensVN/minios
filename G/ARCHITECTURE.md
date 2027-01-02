@@ -1,246 +1,108 @@
-# Kiến trúc trình biên dịch G — audit & lộ trình
+# Kiến trúc trình biên dịch G (v0.42.0)
 
-Tài liệu này ghi lại **hiện trạng kiến trúc**, các **điểm yếu đã xác định**
-(xếp hạng theo mức độ), và **chiến lược migration**. Nó được viết để một người
-mới vào dự án hiểu được *vì sao* các lớp trừu tượng tồn tại, chứ không chỉ
-*chúng là gì*.
+Tài liệu này mô tả **kiến trúc hiện tại** của trình biên dịch ngôn ngữ G sau khi hoàn tất chuyển đổi sang pipeline trung tâm hóa qua IR, tách gói các mô-đun lõi (`checker/`, `irgen/`, `glsp/`), hỗ trợ Capturing Closures không dùng heap và bộ Traits chuẩn tĩnh (`Eq`, `Ord`, `Copy`, `Drop`).
 
 ---
 
-## 1. Hiện trạng (trước Phase 1)
+## 1. Tổng quan Pipeline biên dịch
 
 ```text
-nguồn .g
-   ↓  lexer.py      (320 dòng)   token + ASI
-   ↓  parser.py     (883 dòng)   AST, khử đường (if-expr, destructuring, ::)
-   ↓  driver.py     (397 dòng)   gộp module (import), điều phối, gọi cc
-   ↓  checker.py    (3629 dòng)  phân giải kiểu + kiểm tra + CHÚ THÍCH lên AST
-   ↓  codegen.py    (2213 dòng)  AST + chú thích  →  mã C
-   ↓  cc (gcc/clang)
+nguồn .g  (+ asm/C header qua gbind.py)
+   ↓  lexer.py            (330 dòng)    token + ASI (tự động chèn dấu chấm phẩy)
+   ↓  parser.py         (1.256 dòng)    AST, khử đường cú pháp (if-expr, destructuring, ::, lambda)
+   ↓  driver.py         (1.105 dòng)    nạp module (import / project.py g.toml), điều phối pipeline
+   ↓  checker/          (6.618 dòng)    kiểm tra kiểu, comptime, generics/monomorph, traits, closure env
+   ↓  memcheck.py         (608 dòng)    kiểm tra an toàn bộ nhớ, sử dụng sau di chuyển / thoát stack
+   ↓  irgen/            (2.818 dòng)    hạ AST + chú thích kiểu → SSA-like IR (ir.py, irverify.py)
+   ↓  iropt.py          (1.141 dòng)    tối ưu IR: SROA, devirtualize closure, inlining, constant folding, DCE
+   ├→ backend_c_ir.py   (1.209 dòng)    IR → C99 + g_runtime.h → gcc/clang (Host & MiniOS-G x86_32-none)
+   ├→ backend_llvm.py   (1.071 dòng)    IR → LLVM IR dạng văn bản (.ll) → clang/llc
+   └→ interp.py         (1.251 dòng)    thông dịch trực tiếp IR (dùng cho kiểm chứng opt-diff)
 ```
 
-`types.py` (152 dòng) chứa `GType` — biểu diễn kiểu **đã phân giải**, dùng chung
-cho checker và codegen. Đây là phần thiết kế **tốt** và được giữ nguyên.
-
-### Cách checker và codegen thực sự nói chuyện với nhau
-
-Đây là điểm mấu chốt của toàn bộ audit. Checker không trả về một cấu trúc dữ
-liệu mới; nó **gắn thuộc tính động lên chính các node AST**:
-
-```python
-# checker.py
-def infer(self, e) -> T.GType:
-    t = self._infer(e)
-    e.gtype = t          # ← chú thích ngầm
-    return t
-```
-
-Codegen đọc lại các chú thích đó bằng `getattr`:
-
-```python
-# codegen.py
-def gtype_of(self, e): return getattr(e, "gtype", T.UNKNOWN)
-```
-
-Đã đếm được **58 vị trí** trong `codegen.py` đọc thuộc tính do checker đặt, qua
-**37 tên thuộc tính** khác nhau:
-
-```text
-align arr_copy_from attrs auto_deref bindings by_ref by_ref_elem c_name
-const_names const_value cur_src_file deref_left deref_right deref_subject
-elem_ptr elem_type enum_variant extended gtype is_enum_variant is_extern
-is_fn is_method is_static_method is_str_method iter_kind mutable
-resolved_type result_type src_file var_type widen_i64 widen_signed ...
-```
-
-Không có type nào ràng buộc hợp đồng này. Nó là một **giao diện ngầm, không
-được kiểm tra**, trải trên 5800 dòng của hai file lớn nhất dự án.
+### Quy ước phân tầng cốt lõi
+- **`types.py` (227 dòng)** định nghĩa `GType` (biểu diễn kiểu đã phân giải), dùng chung giữa `checker/`, `layout.py`, `irgen/` và các backend.
+- **`target.py` (208 dòng) & `layout.py` (215 dòng)** tính kích thước, căn lề (`@packed`, `@align(N)`) và độ rộng con trỏ (`usize`/`isize`) theo đích biên dịch (bao gồm `x86_32-none` freestanding cho `MiniOS-G`).
+- **`ir.py` (343 dòng) & `irverify.py` (252 dòng)** là ranh giới cứng giữa frontend và backend: mọi tính năng ngôn ngữ bậc cao (generic, trait, tagged enum, closure, `defer`/`Drop`) đều được hạ hoàn toàn trước khi rời `irgen/`, nên cả 3 backend chỉ cần dịch tập lệnh IR gọn và thống nhất.
 
 ---
 
-## 2. Điểm yếu đã xác định (xếp hạng)
+## 2. Cấu trúc các gói & mô-đun chính
 
-### CRITICAL — Không có middle-end; hợp đồng checker↔codegen là ngầm
+### 2.1. `G/compiler/checker/` (11 mô-đun, 6.618 dòng)
+Tách từ `checker.py` đơn khối theo kiến trúc Mixin hợp nhất trong `Checker`:
 
-*Triệu chứng thật, không phải giả định:* mọi backend mới (LLVM/WASM/native) sẽ
-phải tái hiện **chính xác** 37 thuộc tính ngầm đó, kể cả các quyết định hạ mã
-tinh vi như `arr_copy_from` (sao chép tham số mảng `mut`) hay `by_ref_elem`
-(`for mut x` hạ thành con trỏ). Một backend thứ hai gần như chắc chắn sẽ đọc
-thiếu một thuộc tính và sinh mã sai **âm thầm** — vì `getattr(e, "x", False)`
-trả về mặc định thay vì báo lỗi.
+| Mô-đun | Dòng | Trách nhiệm chính |
+| --- | ---: | --- |
+| `__init__.py` | 214 | Khởi tạo bảng ký hiệu (`Checker`), thứ tự chạy các pha, cơ chế phục hồi đa lỗi `_recover`. |
+| `common.py` | 233 | Hằng số builtin/libc/OS intrinsics, lớp `CheckError`/`CheckErrors`, gợi ý tên gần đúng (`suggest`). |
+| `comptime.py` | 354 | Bộ thông dịch `comptime` (gấp hằng cho cỡ mảng, `const`, `@static_assert`). |
+| `decls.py` | 588 | Thu thập khai báo kiểu, hàm, biến toàn cục, đăng ký 4 Traits chuẩn tĩnh (`Eq`, `Ord`, `Copy`, `Drop`), kiểm tra `impl` và `Self`. |
+| `typesys.py` | 595 | Phân giải `TypeNode` → `GType`, tương thích kiểu, kiểm tra loại trừ lẫn nhau `Copy` vs `Drop` và kiểm tra đệ quy trường `Copy`. |
+| `generics.py` | 767 | Nhân bản đơn hình hóa (monomorphization) cho hàm, struct, enum và `impl` generic kèm kiểm tra ràng buộc trait (`T: Ord + Eq`). |
+| `builtins.py` | 951 | Kiểm tra builtin, format string (`fmt_spec.py`), OS intrinsics (port I/O, CR0–CR4, MSR, `invlpg`, `wbinvd`). |
+| `stmts.py` | 1.013 | Kiểm tra thân hàm, câu lệnh điều khiển, `match` (kiểm tra vét cạn tagged enum), `defer`, `for`, gán giá trị. |
+| `exprs.py` | 745 | Suy luận kiểu biểu thức lõi, truy cập trường/mảng/slice, khởi tạo struct, `try` và method dựng sẵn trên `str`. |
+| `closures.py` | 704 | Suy luận kiểu Lambda và Capturing Closures (quét/viết lại biến capture, tổng hợp `__closure_env_N` / `__closure_fn_N`). |
+| `ops.py` | 403 | Toán tử hai ngôi/một ngôi, kiểm tra miền số nguyên, điều kiện rẽ nhánh và dispatch tĩnh `Eq::eq` / `Ord::cmp`. |
 
-*Hệ quả kéo theo:* không có nơi nào để đặt tối ưu hoá, không có gì để verify,
-không thể cache IR, không thể phân tích luồng dữ liệu.
+### 2.2. `G/compiler/irgen/` (8 mô-đun, 2.818 dòng)
+Hạ AST đã được `Checker` kiểm duyệt sang IR tuyến tính:
 
-**→ Đây là việc phải làm trước tiên, và là nội dung của Phase 1.**
+| Mô-đun | Dòng | Trách nhiệm chính |
+| --- | ---: | --- |
+| `__init__.py` | 172 | Điều phối sinh IR cấp chương trình, sinh khai báo struct/tagged enum/closure env. |
+| `common.py` | 91 | Tiện ích quản lý thanh ghi ảo, nhãn khối cơ bản và ánh xạ kiểu IR. |
+| `decls.py` | 400 | Sinh IR cho hàm, phương thức, biến toàn cục, adapter closure không capture. |
+| `stmts.py` | 396 | Sinh IR cho câu lệnh, quản lý ngăn xếp `self.defers` LIFO và tự động chèn `_AutoDrop` (gọi `Drop::drop` khi rời scope, chuyển quyền sở hữu ở `return x`, huỷ giá trị cũ khi gán lại, dọn dẹp sớm ở `try`). |
+| `exprs.py` | 593 | Sinh IR cho biểu thức, truy cập trường/mảng/slice, khởi tạo struct và closure environment trên stack. |
+| `calls.py` | 269 | Sinh lời gọi hàm trực tiếp, lời gọi qua con trỏ hàm 1-word `fn(...)`, lời gọi fat closure 2-word `Fn(...)` và trait method. |
+| `match.py` | 500 | Sinh bảng nhảy / chuỗi kiểm tra thẻ (tag) và giải nén payload cho `match` trên tagged enum. |
+| `fmt.py` | 399 | Hạ lệnh định dạng chuỗi (`print`/`println`/`format`) xuống lời gọi runtime tối giản. |
 
-### CRITICAL — Ngữ nghĩa hạ mã nằm rải trong codegen, không có chỗ kiểm chứng
+### 2.3. Tối ưu IR, Backend & Runtime
+- **`iropt.py` (1.141 dòng)**: Chạy các pass tối ưu trên IR gồm SROA (tách struct/closure env cục bộ thành thanh ghi vô hướng), devirtualization cho closure đã biết đích gọi, function inlining, gấp hằng (kể cả tagged enum) và loại bỏ mã chết (DCE).
+- **`backend_c_ir.py` (1.209 dòng)** + **`G/runtime/g_runtime.h` (893 dòng)**: Backend mặc định, hỗ trợ cả host và biên dịch freestanding (`--freestanding --target=x86_32-none`) không phụ thuộc libc.
+- **`backend_llvm.py` (1.071 dòng)**: Sinh LLVM IR dạng văn bản (không khoá cứng API `llvmlite`), đã hỗ trợ tagged enum và capturing closures.
+- **`interp.py` (1.251 dòng)**: Thực thi trực tiếp IR trong Python, dùng làm oracle đối chiếu trong bộ kiểm thử `opt-diff` (so sánh kết quả trước và sau `iropt`).
 
-Ví dụ có thật đã gây bug trong các vòng trước:
-
-- mảng phải **sao chép** khi `let b = a` (C thì chia sẻ con trỏ);
-- `defer` phải chạy **sau** khi chốt giá trị trả về (Zig/Go);
-- `str.at(i)` phải kiểm biên như `a[i]`.
-
-Cả ba đều là *quy tắc ngữ nghĩa của G*, nhưng hiện chỉ tồn tại dưới dạng vài
-dòng sinh chuỗi C. Không có biểu diễn nào để một verifier soi được.
-
-### HIGH — Không có lớp trừu tượng backend
-
-`driver.py` gọi thẳng `Codegen(prog).generate()`. Muốn thêm backend phải sửa
-driver, và không có hợp đồng nào định nghĩa "một backend là gì".
-
-### HIGH — Không có target/HAL layer
-
-`inb/outb/cli/sti/rdtsc/read_crN` được xử lý như built-in toàn cục trong
-checker, giả định x86-64. Trên aarch64/riscv chúng vô nghĩa nhưng vẫn qua được
-checker.
-
-### MEDIUM — Memory model chưa được hình thức hoá
-
-Có `*T`, `g_alloc/g_free`, và phân tích con trỏ treo (khá tốt). Nhưng chưa có
-khái niệm rõ ràng cho owned/borrowed, nên không thể thêm ownership analysis mà
-không đụng vào toàn bộ checker.
-
-### MEDIUM — Chưa có generics / traits / Result
-
-Chưa có `Slice<T>` thật (mới chỉ có lát cắt **chuỗi**). `[]T` mang theo độ dài
-là tiền đề cho hầu hết các thứ còn lại.
-
-### MEDIUM — Diagnostics có cấu trúc *(đã triển khai từ v0.30.0)*
-
-`compiler/diag.py` cung cấp mô hình chẩn đoán có cấu trúc (`Span`, `Label`,
-`FixIt`, `Diagnostic`) với mã lỗi/cảnh báo chuẩn hóa (`E0001–E0599`,
-`W0100–W0299`), span phụ đa vị trí (như vị trí `free`/`ret` trong `memcheck`),
-gợi ý sửa nhanh (`FixIt` / LSP `quickfix`), API `driver.collect_diagnostics()`,
-và cờ CLI `--diag-format=text|json|lsp` (chuẩn LSP 3.17) làm nền cho LSP server.
-
-### LOW — Chưa có incremental compilation / package manager
-
-Đúng, nhưng **chưa phải nút thắt**: không có IR thì không có gì để cache.
-Những việc này phụ thuộc Phase 1.
+### 2.4. Thư viện chuẩn & Công cụ (`G/lib/`, `G/tools/`)
+- **`G/lib/`**: Tách thành `core.g` (100% freestanding, không libc/heap, chạy trực tiếp trong `MiniOS-G`) gồm `core/algo.g`, `core/bits.g` (popcount SWAR không libgcc), `core/char.g`, `core/math.g`, `core/option.g` & `core/result.g` (đầy đủ combinators `Option<T>`/`Result<T, E>`), `core/mem.g` (`MemAllocator`, `BumpAllocator`, `PoolAllocator`, `FixedVec<T>`, `FixedString`), `core/sync.g` (`AtomicU32`, `AtomicBool`, `SpinLock`), `core/fmt.g`, `core/iter.g` (`RangeIter`, `SliceIter<T>`), `core/ringbuf.g` (`RingBuf64`, `RingBuf<T>`), `core/collections.g` (`BitSet`, `FixedMap<K, V>`), `core/slice.g`, và `std.g` cho môi trường host.
+- **`G/tools/glsp/` (8 mô-đun)**: Language Server chuẩn LSP 3.17 (diagnostics, quickfix, hover, go-to-definition, completion, documentSymbol, references, rename, signatureHelp, formatting, semanticTokens/full, `textDocument/inlayHint`, `workspace/symbol`).
+- **`G/tools/gbind.py` (556 dòng)**: Đọc biểu tượng từ tệp NASM (`.asm`) và C header để tự động sinh khai báo `extern fn` (đã thay thế toàn bộ 60 khai báo thủ công trong `MiniOS-G/kernel/asm_bindings.g`).
+- **`G/tools/gfmt.py`**: Công cụ định dạng mã nguồn G chuẩn thống nhất (hỗ trợ lời gọi generic `<T>(...)`/`<T>::`, thụt lề chuỗi `.method(...)` nhiều dòng, chế độ `--check`/`--diff`/`--stdin`).
 
 ---
 
-## 3. Chiến lược migration (vì sao làm theo thứ tự này)
+## 3. Quy ước ABI cho các tính năng cốt lõi (v0.42.0)
 
-Nguyên tắc: **không đập đi làm lại**. C backend hiện tại đang chạy đúng 210 ca
-test — nó là tài sản, không phải nợ.
-
-```text
-Giai đoạn A  (ĐÃ XONG — xem §4)
-  Thêm G-IR SONG SONG với đường hiện tại.
-  AST → Typed AST → G-IR → verifier.
-  Đường sinh mã C giữ NGUYÊN, không đụng tới.
-  → rủi ro hồi quy bằng 0; chứng minh IR biểu diễn được toàn bộ ngôn ngữ.
-
-Giai đoạn B  (ĐÃ XONG — xem §7)
-  Viết backend C thứ hai đọc TỪ IR (`--backend=c-ir`).
-  Chạy song song, so khớp đầu ra với backend hiện tại trên cả bộ test.
-  Khi khớp 100% → đổi mặc định, backend cũ thành fallback.
-
-Giai đoạn C  (ĐÃ XONG — v0.28.0)
-  Xoá backend cũ. Lúc này LLVM/WASM chỉ là "một backend nữa đọc IR".
-```
-
-Giai đoạn A là điều kiện tiên quyết cho *mọi thứ* trong roadmap: tối ưu hoá,
-cache, backend mới, phân tích. Vì vậy nó được làm trước generics/traits/package
-manager — dù những thứ kia "nhìn thấy được" hơn với người dùng.
+1. **Capturing Closures không dùng heap (`Fn` vs `fn`)**:
+   - `fn(P...) -> R` giữ nguyên là con trỏ hàm 1-word tương thích hoàn toàn C-ABI (truyền trực tiếp sang C/NASM hoặc làm interrupt handler).
+   - `Fn(P...) -> R` là kiểu fat closure 2-word `{ __fn, __env }`. Khi closure bắt biến cục bộ, `Checker` tổng hợp struct môi trường `__closure_env_N` cấp phát ngay trên stack và hàm cầu nối `__closure_fn_N(env*, P...) -> R`. Hàm thường truyền vào vị trí `Fn(...)` tự động đi qua adapter bỏ qua `__env`.
+2. **Traits chuẩn tĩnh (`Eq`, `Ord`, `Copy`, `Drop`)**:
+   - Được đăng ký sẵn trong `Checker` (vẫn cho phép người dùng tự khai báo đè) và phân giải hoàn toàn lúc biên dịch (static dispatch, không vtable động).
+   - `Copy` và `Drop` loại trừ lẫn nhau ở thời điểm kiểm kiểu; `Copy` kiểm tra đệ quy mọi trường thành viên.
+   - `Drop::drop` gắn trực tiếp vào ngăn xếp `defer` LIFO trong `irgen/stmts.py`, bảo đảm thứ tự huỷ xen kẽ chính xác giữa `defer` tường minh và `_AutoDrop` tự động.
 
 ---
 
-## 4. Đã triển khai trong Phase 1
+## 4. Đích kiểm chứng Freestanding (`MiniOS-G`) & Bộ kiểm thử
 
-| Thành phần | File | Vai trò |
-|---|---|---|
-| Mô hình G-IR | `compiler/ir.py` | Kiểu dữ liệu IR: Module/Func/Block/Instr/Value |
-| Hạ mã AST→IR | `compiler/irgen.py` | Typed AST → G-IR (CFG có basic block) |
-| Trình kiểm IR | `compiler/irverify.py` | Kiểm bất biến cấu trúc & kiểu |
-| Giao diện backend | `compiler/backend.py` | `Backend` ABC + registry |
-| CLI | `--emit-ir`, `--verify-ir` | Xem & kiểm IR |
-
-**G-IR là three-address code trên CFG có basic block.** Các cấu trúc điều khiển
-cấp cao được **hạ hẳn**, không giữ dạng cây:
-
-- `if/while/loop/for` → `Jump` / `Branch` giữa các block;
-- `match` → `Switch` (hoặc chuỗi `Branch` khi pattern không phải hằng);
-- `defer` → nhân bản lời gọi tại **mọi** điểm thoát, theo thứ tự LIFO —
-  đây chính là chỗ ngữ nghĩa "defer chạy sau khi chốt giá trị trả về" trở nên
-  **nhìn thấy được** trong IR thay vì ẩn trong chuỗi C;
-- biến cục bộ → `Alloca` + `Load`/`Store` (dạng địa chỉ, chưa SSA);
-- truy cập trường/phần tử → `FieldAddr` / `ElemAddr` rồi `Load`/`Store`.
-
-Cách này giữ IR **đủ thấp để LLVM/WASM tiêu thụ trực tiếp**, nhưng vẫn mang đủ
-thông tin kiểu (`GType` dùng lại nguyên vẹn) để backend C tái tạo mã đọc được.
-
-### Điều gì được kiểm chứng
-
-`tests/run_ir.sh` hạ **toàn bộ** ví dụ + ca test sang IR rồi chạy verifier. Đây
-là bằng chứng cho tuyên bố "IR biểu diễn được cả ngôn ngữ" — không phải lời hứa.
+- **`MiniOS-G/`**: Hạt nhân x86-32 viết bằng G (`vga.g`, `serial.g`, `gdt.g`, `pic_pit.g`, `idt.g`, `kmem.g`, `main.g`, `asm_bindings.g`) liên kết với bootloader và stub ngắt NASM (`Bootloader.asm`, `entry.asm`, `interrupts.asm`), biên dịch hoàn toàn bằng `G` ở chế độ `--freestanding --target=x86_32-none` (`kernel.bin` = 77.840 byte <= 448 KiB).
+- **Bộ kiểm thử (590/590 ca đạt)**: Gồm 187 kiểm thử đơn vị (`unittest`), 258 kiểm thử ngôn ngữ (`run_tests.sh`), 104 ca đối chiếu tối ưu (`run_opt_diff.sh`), 25 kiểm thử target/freestanding (`run_target.sh`) và 16 kiểm tra nhị phân/ELF trên `MiniOS-G`.
 
 ---
 
-## 5. Đã triển khai trong Phase 2 (một phần): Slice
+## 5. Nợ kỹ thuật hiện tại & hướng phát triển (v0.38.0 – v0.40.0)
 
-`slice<T>` / `mut slice<T>` — con trỏ béo `(ptr, len)`; xem README 0.13.0.
+1. **Tách quản lý dự án khỏi `G/compiler/driver.py` (1.105 dòng)**: Chuyển logic phân giải đồ thị module và `g.toml` sang `project.py`.
+2. **v0.38.0 – v0.38.5**: Nâng cấp escape analysis trong `memcheck.py` (chặn tham chiếu closure/slice thoát stack), bổ sung `core/result.g`, `core/mem.g` (Trait `Allocator`, `BumpAllocator`, `FixedVec<T, N>`), `core/iter.g` và `core/str.g`.
+3. **v0.39.0 – v0.40.0**: Đồng bộ 100% parity giữa `backend_llvm.py` và `backend_c_ir.py`, phát thông tin gỡ lỗi DWARF (`-g`) cho GDB/QEMU và nâng cấp `glsp` + `g.toml` workspace.
 
-Vì sao slice được làm **trước** generics/traits, dù roadmap gốc xếp sau: nó
-không cần thay đổi hệ kiểu (chỉ thêm một `kind`), nhưng loại bỏ được thành ngữ
-"con trỏ trần + độ dài rời" ở mọi nơi — thứ mà generics/traits sẽ phải xây
-chồng lên. Làm ngược lại thì phải viết lại container hai lần.
+## 6. Tiến hóa kiến trúc G (v0.38.0 – v0.42.0)
 
-Ba bất biến của thiết kế, được khoá bằng test:
-1. slice **không bao giờ** tự rã thành `*T` (rã = vứt độ dài);
-2. quyền ghi ở **kiểu** (`mut slice<T>`), không ở biến giữ nó;
-3. chuyển ngầm mảng→slice quyết định ở **một chỗ duy nhất** (`Checker.coerce`),
-   codegen và irgen chỉ đọc dấu — không lặp lại suy luận đích.
-
-## 6. Đã triển khai trong Phase 5 (một phần): Target/HAL
-
-`compiler/target.py` — mô hình **năng lực**; xem README 0.14.0. Việc này được
-kéo lên trước generics vì nó không phải "tính năng thiếu" mà là một **lỗi đúng
-nghĩa**: mã dùng `outb` biên dịch sạch trên aarch64 rồi chạy no-op.
-
-Còn lại của Phase 5: chọn toolchain chéo tự động, layout/ABI theo target
-(hiện `ptr_bits` đã có trong `Target` nhưng `types.py` vẫn giả định 64-bit).
-
-## 7. Giai đoạn B đang chạy: backend C đọc từ IR
-
-`--backend=c-ir` khớp **101/101, 0 khác, 0 chưa hỗ trợ** — gồm cả freestanding
-và panic (`tests/run_backend_diff.sh`). **Tiêu chí thoát của Giai đoạn B đã
-đạt.**
-
-Nguyên tắc đã theo suốt: mọi thứ còn thiếu đều hạ trong `irgen.py`, **không
-phải** trong backend. Bằng chứng: *mọi* khác biệt mà bộ so khớp tìm ra đều là
-lỗi của tầng hạ mã IR — tức là lỗi mà LLVM/WASM cũng sẽ dính.
-
-Bài học về PHẠM VI kiểm chứng: bộ so khớp ban đầu chỉ chạy `examples/` +
-`tests/cases/` và báo "93/93 khớp" khi `asm` mở rộng, `s.at()` và chế độ
-freestanding vẫn còn hỏng. Chỉ khi mở rộng sang `tests/freestanding/` và
-`tests/panic/` mới lộ ra. Một bộ so khớp chỉ mạnh bằng phạm vi đầu vào của nó.
-
-### Giai đoạn C (ĐÃ XONG — v0.28.0)
-
-Đã đổi mặc định sang backend C đọc từ G-IR (`backend_c_ir.py` đăng ký tên `c`
-và giữ bí danh `c-ir`), hợp nhất frontend trong `driver.py` (`Checker` →
-`memcheck` → `-w`/`-W`), tách `compiler/fmt_spec.py`, xóa bỏ hoàn toàn
-`compiler/codegen.py` (2.490 dòng) cùng `AstBackend`, và dọn 11 thuộc tính động
-không còn dùng trong `checker.py`. `tests/run_backend_diff.sh` chuyển sang so
-khớp mặc định `c` với `c --opt-ir` (106/106 khớp, `run_tests.sh` 248/248 pass
-với 0 cảnh báo C).
-
-## 8. CHƯA làm (nói rõ để không gây hiểu nhầm)
-
-Các mục sau **chưa được triển khai**, mới chỉ có chỗ đứng trong kiến trúc:
-
-- backend LLVM / WASM / native;
-
-- borrow-checker toàn phần kiểu Rust (từ **v0.29.0**, `compiler/memcheck.py` đã
-  chạy phân tích luồng dữ liệu trên **G-IR CFG** để bắt `use-after-free`,
-  `double-free`, alias cục bộ, `defer`, `realloc` và rò rỉ heap nội-hàm kèm
-  tóm tắt liên-hàm nhẹ; các trường hợp xuyên struct/mảng phức tạp vẫn chưa
-  kiểm tra đầy đủ);
-- incremental compilation, IR cache, package manager; LSP có `tools/glsp/` (`publishDiagnostics`, `quickfix`, `hover`, `definition`, `completion`, `documentSymbol`, `references`, `rename`, `signatureHelp`, `formatting`, `semanticTokens`, kèm CLI `tools/gfmt.py` và VS Code extension tại `editors/vscode/`);
-- backend WASM (LLVM đã có; WASM là thêm một target cho cùng đường ống).
-
-Roadmap chi tiết cho từng mục: xem §2 (xếp hạng) và §3 (thứ tự).
+* **v0.38.0**: Tách `checker/exprs.py` thành `exprs.py`, `closures.py`, `ops.py`; bổ sung `core/result.g`, `core/mem.g` (`MemAllocator`, `BumpAllocator`, `PoolAllocator`, `FixedVec<T>`, `FixedString`), phân tích thoát stack `W0205` (`memcheck.py`) và tích hợp `MiniOS-G/kernel/kmem.g`.
+* **v0.39.0**: Hỗ trợ đầy đủ `struct` chứa trường `Fn(...)` closure (kèm `W0205` và phát mã C/LLVM); bổ sung `core/sync.g` (`AtomicU32`, `AtomicBool`, `SpinLock`), `core/fmt.g`, `vol_read`/`vol_write` trong `backend_llvm.py`, lọc dương tính giả `W0205` theo kiểu (`_type_may_hold_ref`), và tích hợp `SpinLock` + `core/fmt` vào `MiniOS-G/kernel/kmem.g`.
+* **v0.40.0**: Hoàn thiện bộ combinators cho `Option<T>` và `Result<T, E>` (`or`, `or_else`, `and`, `xor`, `ok_or_else`, `map_or`, `map_or_else`, `is_some_and`, `is_ok_and`, `is_err_and`, `inspect`, `inspect_err`, `option_flatten`, `option_zip_with`, `result_transpose`); bổ sung `core/iter.g` (`RangeIter`, `SliceIter<T>`); hỗ trợ chuỗi gọi `.method(...)` nhiều dòng trong `lexer.py` và sửa lỗi đánh giá hai lần đối số `assert_*`/`check_*` trong `irgen/fmt.py`.
+* **v0.41.0**: Nâng cấp `core/ringbuf.g` với `RingBuf<T>` generic; bổ sung `core/collections.g` (`BitSet`, `FixedMap<K, V>`); thay `popcount` sang SWAR 32-bit O(1) không phụ thuộc `libgcc` (`__popcountdi2`) và tích hợp `BitSet` PMM (128 khung trang 4 KiB) vào `MiniOS-G/kernel/kmem.g`.
+* **v0.42.0**: Nâng cấp `gfmt.py` (lời gọi generic `<T>(...)`/`<T>::` và thụt lề chuỗi `.method(...)` nhiều dòng) cùng `glsp` LSP 3.17 (`textDocument/inlayHint` và `workspace/symbol`).

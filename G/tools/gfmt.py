@@ -180,6 +180,7 @@ def _is_generic_open(tokens: list, idx: int) -> bool:
         return False
     depth = 1
     found_close = False
+    close_j = -1
     for j in range(idx + 1, len(tokens)):
         tk, tv = tokens[j]
         if tk == "op" and tv == "<":
@@ -188,11 +189,16 @@ def _is_generic_open(tokens: list, idx: int) -> bool:
             depth -= 1
             if depth == 0:
                 found_close = True
+                close_j = j
                 break
         elif tk == "op" and tv in (";", "{", "}", "&&", "||", "=", "==", "!=", "<=", ">="):
             return False
     if not found_close:
         return False
+    if close_j + 1 < len(tokens):
+        nk, nv = tokens[close_j + 1]
+        if nk == "op" and nv in ("(", "::"):
+            return True
     if is_impl_kw or prev_v == "slice":
         return True
     if idx >= 2:
@@ -385,8 +391,10 @@ def format_g_source(text: str, tab_size: int = 4, insert_spaces: bool = True) ->
                 break
 
         line_indent = max(0, indent - leading_closes)
+        is_dot_cont = bool(tokens) and tokens[0] == ("op", ".")
+        emit_indent = line_indent + 1 if is_dot_cont else line_indent
         formatted_body = _format_tokens_inline(tokens)
-        out_lines.append((unit * line_indent) + formatted_body)
+        out_lines.append((unit * emit_indent) + formatted_body)
         prev_blank = False
 
         net = 0
