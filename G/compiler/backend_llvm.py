@@ -940,6 +940,19 @@ class LLVMBackend(IRBackend):
 
     def _intrinsic(self, ins, d, A, env):
         name = ins.extra.get("name")
+        if name == "vol_read":
+            pt = A[0].type
+            et = self.ty(pt.elem) if (pt and pt.elem) else self.ty(ins.type)
+            pv = self.val(A[0], env)
+            self.w(f"  {d} = load volatile {et}, {et}* {pv}")
+            return
+        if name == "vol_write":
+            pt = A[0].type
+            et = self.ty(pt.elem) if (pt and pt.elem) else self.ty(A[1].type)
+            pv = self.val(A[0], env)
+            vv = self.val(A[1], env)
+            self.w(f"  store volatile {et} {vv}, {et}* {pv}")
+            return
         if name == "makeslice":
             et = self.ty(ins.type.elem)
             base, lo, hi = A[0], A[1], A[2]
