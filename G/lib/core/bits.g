@@ -1,15 +1,16 @@
 // G Core Library - Thao tác bit, căn chỉnh địa chỉ và tách/ghép 64-bit.
 // 100% freestanding: không phụ thuộc libc, libm hay heap.
 
-// Đếm số bit 1 (popcount)
+fn _popcount32(x: u32) -> int {
+    let mut v: u32 = x - ((x >> (1 as u32)) & (0x55555555 as u32))
+    v = (v & (0x33333333 as u32)) + ((v >> (2 as u32)) & (0x33333333 as u32))
+    v = (v + (v >> (4 as u32))) & (0x0F0F0F0F as u32)
+    return (((v * (0x01010101 as u32)) >> (24 as u32)) as int)
+}
+
+// Đếm số bit 1 (popcount) — SWAR O(1) 32-bit, không sinh __popcountdi2 trên freestanding x86-32
 fn popcount(x: u64) -> int {
-    let mut n: u64 = x
-    let mut count: int = 0
-    while n != 0 {
-        count += (n & 1) as int
-        n = n >> 1
-    }
-    return count
+    return _popcount32(x as u32) + _popcount32((x >> (32 as u64)) as u32)
 }
 
 // n có phải luỹ thừa của hai?
