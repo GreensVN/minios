@@ -16,6 +16,9 @@ Các lỗi phát hiện ở thời điểm biên dịch (gắn vào `checker.war
      `g_alloc`, `realloc`, `g_realloc`) chưa được giải phóng và chưa thoát ra
      ngoài hàm (`return`, gán vào trường struct/mảng/global, hoặc truyền cho hàm
      có khả năng giải phóng/lưu giữ) khi hàm kết thúc.
+  4. stack-escape (W0205): trả về hoặc lưu ra biến toàn cục / tham số con trỏ một
+     con trỏ, slice (`slice<T>`), closure (`Fn(...)`), hoặc struct (như `FixedVec`,
+     `BumpAllocator`) đang tham chiếu tới biến/mảng cục bộ trên stack của hàm.
 """
 
 from collections import deque
@@ -151,6 +154,100 @@ def _collect_escaping_callees(mod: I.Module) -> set:
     return escaping
 
 
+def _build_type_maps(mod: I.Module):
+    """Lập bảng tra cứu bố cục struct/enum trong module để kiểm tra kiểu có thể mang tham chiếu."""
+    smap = {s.name: s for s in getattr(mod, "structs", ())}
+    emap = {e.name: e for e in getattr(mod, "enums", ())}
+    return smap, emap
+
+
+def _type_may_hold_ref(ty, type_maps, seen=None) -> bool:
+    """Trả về True nếu kiểu `ty` có thể chứa con trỏ/slice/closure/str (có khả năng stack-escape).
+    Trả về False cho kiểu thuần giá trị (vd Result<usize, CoreError>, Result<bool, CoreError>, struct số)."""
+    if ty is None:
+        return True
+    k = getattr(ty, "kind", None)
+    if k in ("ptr", "slice", "str", "closure", "unknown"):
+        return True
+    if k in ("int", "float", "bool", "char", "void", "func"):
+        return False
+    if k == "array":
+        return _type_may_hold_ref(getattr(ty, "elem", None), type_maps, seen)
+    if type_maps is None:
+        return k in ("struct", "enum")
+    smap, emap = type_maps
+    nm = getattr(ty, "name", "") or ""
+    if not nm:
+        return True
+    if seen is None:
+        seen = set()
+    key = (k, nm)
+    if key in seen:
+        return False
+    seen.add(key)
+    if k == "struct":
+        if nm.startswith("__g_closure_"):
+            return True
+        sl = smap.get(nm)
+        if sl is None:
+            return True
+        return any(_type_may_hold_ref(ft, type_maps, seen) for _fn, ft in sl.fields)
+    if k == "enum":
+        el = emap.get(nm)
+        if el is None:
+            return True
+        if not el.is_tagged:
+            return False
+        for pts in el.payloads.values():
+            for pt in pts:
+                if _type_may_hold_ref(pt, type_maps, seen):
+                    return True
+        return False
+    return False
+
+
+def _collect_param_to_ret_callees(mod: I.Module, type_maps=None) -> dict:
+    """Tóm tắt liên-hàm nhẹ: với mỗi hàm nhận tham số con trỏ/slice và trả về
+    con trỏ/slice/struct, xác định tập chỉ số tham số có thể chảy vào giá trị trả về
+    (vd `FixedVec::from_slice`, `BumpAllocator::from_raw`, hàm trả về sub-slice)."""
+    res = {}
+    for fn in mod.funcs:
+        if fn.is_extern or not fn.blocks:
+            continue
+        if fn.ret is None or not _type_may_hold_ref(fn.ret, type_maps):
+            continue
+        ptr_param_indices = {
+            idx for idx, p in enumerate(fn.params)
+            if p.type is not None and p.type.kind in ("ptr", "slice", "struct", "enum", "closure")
+        }
+        if not ptr_param_indices:
+            continue
+        # Kiểm tra nhanh: hàm có trả về kiểu chứa tham chiếu và không phải chỉ trả literal
+        # (nếu thân hàm có dùng tham số đó trong store/makeslice/ret thì ghi nhận)
+        used_params = set()
+        pname_to_idx = {p.name: idx for idx, p in enumerate(fn.params) if idx in ptr_param_indices}
+        for b in fn.blocks:
+            for ins in b.instrs:
+                for a in ins.args:
+                    if a.kind == "temp" and a.name in pname_to_idx:
+                        used_params.add(pname_to_idx[a.name])
+            if b.term is not None and b.term.op == "ret":
+                for a in b.term.args:
+                    if a.kind == "temp" and a.name in pname_to_idx:
+                        used_params.add(pname_to_idx[a.name])
+        if used_params:
+            direct = set()
+            deref = set()
+            for idx in used_params:
+                par = fn.params[idx]
+                if par.name == "self" and par.type is not None and par.type.kind == "ptr":
+                    deref.add(idx)
+                else:
+                    direct.add(idx)
+            res[fn.name] = (direct, deref)
+    return res
+
+
 def _find_loop_blocks(fn: I.Func) -> set:
     """Tìm các block nằm trong ít nhất một chu trình (vòng lặp) của CFG."""
     bmap = {b.label: b for b in fn.blocks}
@@ -188,7 +285,7 @@ def _find_modified_slots_in_loops(fn: I.Func, loop_blocks: set, allocas: dict) -
     return mod_slots
 
 
-def check_function(fn: I.Func, escaping_callees: set, emit_warn):
+def check_function(fn: I.Func, escaping_callees: set, emit_warn, param_to_ret: dict = None, type_maps=None):
     """Phân tích luồng dữ liệu trên CFG của một hàm G-IR."""
     if fn.is_extern or not fn.blocks:
         return
@@ -196,13 +293,17 @@ def check_function(fn: I.Func, escaping_callees: set, emit_warn):
     bmap = {b.label: b for b in fn.blocks}
     entry_label = fn.blocks[0].label
 
+    param_to_ret = param_to_ret or {}
+
     # 1. Thu thập các slot alloca (biến cục bộ) và tên người đọc được
-    allocas = {}  # temp_name -> human_var_name
+    allocas = {}       # temp_name -> human_var_name
+    alloca_loc = {}    # temp_name -> (line, col)
     for b in fn.blocks:
         for ins in b.instrs:
             if ins.op == "alloca" and ins.dst is not None:
                 vname = ins.extra.get("name") or ins.dst.name
                 allocas[ins.dst.name] = vname
+                alloca_loc[ins.dst.name] = (ins.line, ins.col)
 
     loop_blocks = _find_loop_blocks(fn)
     loop_mod_slots = _find_modified_slots_in_loops(fn, loop_blocks, allocas)
@@ -251,11 +352,21 @@ def check_function(fn: I.Func, escaping_callees: set, emit_warn):
         if v is None:
             return set()
         if v.kind == "temp":
+            if v.name in allocas:
+                return {f"stack:{v.name}"}
             return set(tr.get(v.name, ()))
         return set()
 
+    def _stack_regs(regs: set) -> set:
+        return {r for r in regs if r.startswith("stack:")}
+
+    def _heap_regs(regs: set) -> set:
+        return {r for r in regs if not r.startswith("stack:")}
+
     def _mark_escaped(regs: set, rs: dict):
         for r in regs:
+            if r.startswith("stack:"):
+                continue
             cur = rs.get(r)
             if cur in (OWNED, ALIVE):
                 rs[r] = ESCAPED
@@ -271,9 +382,51 @@ def check_function(fn: I.Func, escaping_callees: set, emit_warn):
     # Tìm tên biến gần nhất gắn với một temp trong block
     def _step_block(b: I.Block, state, report: bool, reported: set):
         sr, tr, rs = _clone_state(state)
-        temp_hint = {}  # temp_name -> human var name
+        temp_hint = {}   # temp_name -> human var name
+        field_owner = {} # temp_name -> local alloca temp_name (for fieldaddr/elemaddr)
         for p in fn.params:
             temp_hint[p.name] = p.name
+
+        def check_stack_escape(val: I.Value, regs: set, how: str, line: int, col: int):
+            if not report:
+                return
+            sregs = _stack_regs(regs)
+            if not sregs:
+                return
+            # Chỉ cảnh báo với kiểu thực sự có thể mang tham chiếu (bỏ qua Result<usize, E>, struct thuần số...)
+            if val is not None and val.type is not None:
+                if not _type_may_hold_ref(val.type, type_maps):
+                    return
+            for r in sorted(sregs):
+                slot = r[len("stack:"):]
+                vname = allocas.get(slot, slot)
+                sline, scol = alloca_loc.get(slot, (0, 0))
+                vtype = val.type if val is not None else None
+                if vname.startswith("__closure_env") or (
+                    vtype is not None and (
+                        vtype.kind == "closure"
+                        or (vtype.kind == "struct" and (vtype.name or "").startswith("__g_closure_"))
+                    )
+                ):
+                    kind_desc = "closure tham chiếu tới biến cục bộ trên stack"
+                elif vtype is not None and vtype.kind == "slice":
+                    kind_desc = f"slice tham chiếu tới biến/mảng cục bộ '{vname}' trên stack"
+                elif vtype is not None and vtype.kind == "struct":
+                    kind_desc = f"giá trị '{vtype.name}' chứa tham chiếu tới biến cục bộ '{vname}' trên stack"
+                else:
+                    kind_desc = f"con trỏ tới biến cục bộ '{vname}' trên stack"
+                sec = []
+                if sline > 0 and (sline, scol) != (line, col):
+                    sec.append(Label(
+                        Span(fn.src_file or "", sline, scol),
+                        f"biến cục bộ '{vname}' được cấp phát trên stack tại đây",
+                    ))
+                warn_once(
+                    ("stack_escape", line, col, r),
+                    f"stack-escape: {how} {kind_desc} (sẽ treo sau khi hàm kết thúc)",
+                    line, col, code="W0205", labels=sec,
+                    notes=["không trả về hoặc lưu ra ngoài tham chiếu tới biến/mảng cục bộ; hãy truyền buffer từ hàm gọi hoặc dùng BumpAllocator/heap"],
+                )
 
         def warn_once(key, msg, line, col, code="", labels=(), notes=()):
             if not report:
@@ -289,6 +442,8 @@ def check_function(fn: I.Func, escaping_callees: set, emit_warn):
             regs = tr.get(val.name, ())
             hint = temp_hint.get(val.name, "")
             for r in regs:
+                if r.startswith("stack:"):
+                    continue
                 st = rs.get(r)
                 info = regions.get(r)
                 sec = []
@@ -316,7 +471,7 @@ def check_function(fn: I.Func, escaping_callees: set, emit_warn):
                     )
 
         def do_free(ptr_val: I.Value, cname: str, ins: I.Instr):
-            regs = _val_regs(ptr_val, tr)
+            regs = _heap_regs(_val_regs(ptr_val, tr))
             hint = temp_hint.get(ptr_val.name, "") if ptr_val and ptr_val.kind == "temp" else ""
             src_slot = temp_hint.get(f"__slot:{ptr_val.name}") if ptr_val and ptr_val.kind == "temp" else None
             # Nếu con trỏ chưa gắn region nhưng đọc trực tiếp từ biến cục bộ
@@ -380,6 +535,15 @@ def check_function(fn: I.Func, escaping_callees: set, emit_warn):
                         tr[dst_name] = set(sr.get(ptr.name, ()))
                         temp_hint[dst_name] = vname
                         temp_hint[f"__slot:{dst_name}"] = ptr.name
+                elif ptr.kind == "temp" and ptr.name in field_owner:
+                    # Đọc trường/phần tử của struct/mảng cục bộ
+                    owner = field_owner[ptr.name]
+                    if dst_name is not None:
+                        # Chỉ truyền vết stack nếu kiểu đọc ra có thể chứa tham chiếu
+                        if ins.dst.type is None or ins.dst.type.kind in ("ptr", "slice", "str", "struct", "enum", "closure", "unknown"):
+                            tr[dst_name] = _stack_regs(sr.get(owner, set()))
+                        else:
+                            tr[dst_name] = set()
                 else:
                     # Giải tham chiếu con trỏ (*p)
                     check_uaf(ptr, "giải tham chiếu con trỏ", ins.line, ins.col)
@@ -401,10 +565,23 @@ def check_function(fn: I.Func, escaping_callees: set, emit_warn):
                         info = regions.get(r)
                         if info is not None and not info.var_hint and not vname.startswith("__"):
                             info.var_hint = vname
+                elif dst.kind == "temp" and dst.name in field_owner:
+                    # Ghi vào trường/phần tử của struct/closure/mảng cục bộ -> lan truyền vết stack lên chủ sở hữu
+                    owner = field_owner[dst.name]
+                    check_uaf(val, "lưu con trỏ", ins.line, ins.col)
+                    s_taint = _stack_regs(vregs)
+                    if s_taint:
+                        sr.setdefault(owner, set()).update(s_taint)
+                    _mark_escaped(vregs, rs)
                 else:
                     # Ghi qua con trỏ (*p = v, p[i] = v, p.f = v, @global = v)
                     check_uaf(dst, "ghi qua con trỏ", ins.line, ins.col)
                     check_uaf(val, "lưu con trỏ", ins.line, ins.col)
+                    # Kiểm tra stack-escape khi ghi vào global hoặc tham số con trỏ bên ngoài
+                    dst_regs = _val_regs(dst, tr)
+                    if dst.kind == "global" or any(r.startswith("param:") for r in dst_regs):
+                        where = "lưu vào biến toàn cục" if dst.kind == "global" else "ghi qua tham số con trỏ bên ngoài"
+                        check_stack_escape(val, vregs, where, ins.line, ins.col)
                     # Con trỏ được lưu vào struct/mảng/global -> thoát khỏi hàm
                     _mark_escaped(vregs, rs)
                 continue
@@ -412,9 +589,18 @@ def check_function(fn: I.Func, escaping_callees: set, emit_warn):
             if op in ("elemaddr", "fieldaddr", "ptradd"):
                 base = ins.args[0]
                 if base.kind == "temp" and base.name in allocas:
-                    # Địa chỉ trường/phần tử của biến stack -> không phải heap region
+                    # Địa chỉ trường/phần tử của biến stack -> mang vết stack của slot đó
                     if dst_name is not None:
-                        tr[dst_name] = set()
+                        tr[dst_name] = {f"stack:{base.name}"}
+                        field_owner[dst_name] = base.name
+                        temp_hint[dst_name] = allocas[base.name]
+                elif base.kind == "temp" and base.name in field_owner:
+                    # Truy cập lồng nhau trên trường/phần tử của biến stack
+                    owner = field_owner[base.name]
+                    if dst_name is not None:
+                        tr[dst_name] = {f"stack:{owner}"}
+                        field_owner[dst_name] = owner
+                        temp_hint[dst_name] = allocas.get(owner, owner)
                 else:
                     desc = {
                         "elemaddr": "truy cập phần tử qua con trỏ",
@@ -431,9 +617,17 @@ def check_function(fn: I.Func, escaping_callees: set, emit_warn):
             if op in ("cast", "bitcast"):
                 src = ins.args[0]
                 if dst_name is not None:
-                    tr[dst_name] = _val_regs(src, tr)
-                    if src.kind == "temp" and src.name in temp_hint:
-                        temp_hint[dst_name] = temp_hint[src.name]
+                    if src.kind == "temp" and src.name in allocas:
+                        tr[dst_name] = {f"stack:{src.name}"}
+                        temp_hint[dst_name] = allocas[src.name]
+                    elif src.kind == "temp" and src.name in field_owner:
+                        owner = field_owner[src.name]
+                        tr[dst_name] = {f"stack:{owner}"}
+                        temp_hint[dst_name] = allocas.get(owner, owner)
+                    else:
+                        tr[dst_name] = _val_regs(src, tr)
+                        if src.kind == "temp" and src.name in temp_hint:
+                            temp_hint[dst_name] = temp_hint[src.name]
                 continue
 
             if op == "select":
@@ -502,7 +696,24 @@ def check_function(fn: I.Func, escaping_callees: set, emit_warn):
                     if not is_print and (op == "callptr" or callee in escaping_callees):
                         _mark_escaped(_val_regs(a, tr), rs)
                 if dst_name is not None:
-                    tr[dst_name] = set()
+                    ret_s = set()
+                    if op == "call" and callee in param_to_ret:
+                        direct_ps, deref_ps = param_to_ret[callee]
+                        for pidx in direct_ps:
+                            if pidx < len(arg_list):
+                                a = arg_list[pidx]
+                                if a.kind == "temp" and a.name in allocas:
+                                    ret_s.add(f"stack:{a.name}")
+                                else:
+                                    ret_s |= _stack_regs(_val_regs(a, tr))
+                        for pidx in deref_ps:
+                            if pidx < len(arg_list):
+                                a = arg_list[pidx]
+                                if a.kind == "temp" and a.name in allocas:
+                                    ret_s |= _stack_regs(sr.get(a.name, set()))
+                                else:
+                                    ret_s |= _stack_regs(_val_regs(a, tr))
+                    tr[dst_name] = ret_s
                 continue
 
         # Terminator
@@ -510,9 +721,11 @@ def check_function(fn: I.Func, escaping_callees: set, emit_warn):
         if term is not None and term.op == "ret":
             if term.args:
                 rv = term.args[0]
-                check_uaf(rv, "trả về con trỏ", term.line or (b.instrs[-1].line if b.instrs else 0),
-                          term.col)
-                _mark_escaped(_val_regs(rv, tr), rs)
+                ret_line = term.line or (b.instrs[-1].line if b.instrs else 0)
+                check_uaf(rv, "trả về con trỏ", ret_line, term.col)
+                rv_regs = _val_regs(rv, tr)
+                check_stack_escape(rv, rv_regs, "trả về", ret_line, term.col)
+                _mark_escaped(rv_regs, rs)
             # Kiểm tra rò rỉ bộ nhớ (heap region vẫn còn OWNED khi hàm kết thúc)
             if report:
                 for r, st in rs.items():
@@ -586,7 +799,9 @@ def check_function(fn: I.Func, escaping_callees: set, emit_warn):
 
 def check_module(mod: I.Module, checker):
     """Chạy phân tích an toàn bộ nhớ trên toàn bộ module G-IR, gắn cảnh báo vào `checker`."""
+    type_maps = _build_type_maps(mod)
     escaping_callees = _collect_escaping_callees(mod)
+    param_to_ret = _collect_param_to_ret_callees(mod, type_maps=type_maps)
 
     def emit_warn(msg, line, col, src_file, code="", labels=(), notes=()):
         sf = src_file or checker.cur_src_file or ""
@@ -605,4 +820,4 @@ def check_module(mod: I.Module, checker):
             checker.warnings.append(d)
 
     for fn in mod.funcs:
-        check_function(fn, escaping_callees, emit_warn)
+        check_function(fn, escaping_callees, emit_warn, param_to_ret=param_to_ret, type_maps=type_maps)
