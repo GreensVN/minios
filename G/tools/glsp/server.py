@@ -166,6 +166,8 @@ class GLSPServer:
                     "retriggerCharacters": [","],
                 },
                 "documentFormattingProvider": True,
+                "inlayHintProvider": True,
+                "workspaceSymbolProvider": True,
                 "semanticTokensProvider": {
                     "legend": {
                         "tokenTypes": list(SEMANTIC_TOKEN_TYPES),
@@ -457,6 +459,55 @@ class GLSPServer:
         data = idx.semantic_tokens_full(doc["text"])
         self.send_response(req_id, {"data": data})
 
+    def handle_inlay_hint(self, req_id, params):
+        uri = (params.get("textDocument") or {}).get("uri", "")
+        doc = self.documents.get(uri)
+        idx = self.cached_index.get(uri)
+        if not doc or idx is None:
+            self.send_response(req_id, [])
+            return
+        rng = params.get("range")
+        self.send_response(req_id, idx.inlay_hints_for_range(doc["text"], rng))
+
+    def handle_workspace_symbol(self, req_id, params):
+        from .constants import (
+            SYM_CONSTANT, SYM_ENUM, SYM_FUNCTION, SYM_INTERFACE,
+            SYM_STRUCT, SYM_VARIABLE,
+        )
+        kind_map = {
+            "function": SYM_FUNCTION,
+            "struct": SYM_STRUCT,
+            "enum": SYM_ENUM,
+            "trait": SYM_INTERFACE,
+            "const": SYM_CONSTANT,
+            "var": SYM_VARIABLE,
+            "type": SYM_STRUCT,
+        }
+        q = (params.get("query") or "").strip().lower()
+        results = []
+        seen = set()
+        for uri in sorted(self.documents.keys()):
+            idx = self.cached_index.get(uri)
+            if idx is None:
+                continue
+            for name, sym in idx.top_defs.items():
+                if q and q not in name.lower():
+                    continue
+                key = (sym.name, sym.kind, sym.file, sym.line, sym.col)
+                if key in seen:
+                    continue
+                seen.add(key)
+                item = {
+                    "name": sym.name,
+                    "kind": kind_map.get(sym.kind, SYM_VARIABLE),
+                    "location": sym.to_lsp_location(),
+                }
+                if sym.owner:
+                    item["containerName"] = sym.owner
+                results.append(item)
+        results.sort(key=lambda r: (r["name"].lower(), r["location"]["uri"], r["location"]["range"]["start"]["line"]))
+        self.send_response(req_id, results)
+
     def handle_message(self, msg: dict):
         method = msg.get("method")
         req_id = msg.get("id")
@@ -500,6 +551,10 @@ class GLSPServer:
             self.handle_formatting(req_id, params)
         elif method == "textDocument/semanticTokens/full":
             self.handle_semantic_tokens_full(req_id, params)
+        elif method == "textDocument/inlayHint":
+            self.handle_inlay_hint(req_id, params)
+        elif method == "workspace/symbol":
+            self.handle_workspace_symbol(req_id, params)
         elif req_id is not None:
             self.send_response(req_id, error={
                 "code": -32601,
