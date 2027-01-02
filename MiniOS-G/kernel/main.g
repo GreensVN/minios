@@ -9,6 +9,7 @@ extern import vga
 extern import gdt
 extern import pic_pit
 extern import idt
+extern import kmem
 
 fn log_line(msg: str) {
     vga_puts(msg)
@@ -61,6 +62,12 @@ fn kernel_main(magic: u32, info: u32) {
 
     pit_init(100)
     log_line("[ok]   8253 PIT timer (100 Hz)")
+
+    if kmem_init() {
+        log_line(kmem_status_cstr())
+    } else {
+        log_line("[fail] kmem khoi tao that bai")
+    }
 
     sti()
     log_line("[ready] MiniOS-G v0.1 san sang — cho ngat CPU (hlt)...")
