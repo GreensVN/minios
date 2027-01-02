@@ -38,7 +38,9 @@ from .common import (
 from .builtins import BuiltinsMixin
 from .comptime import ComptimeMixin
 from .decls import DeclsMixin
+from .closures import ClosuresMixin
 from .exprs import ExprsMixin
+from .ops import OpsMixin
 from .generics import GenericsMixin
 from .stmts import StmtsMixin
 from .typesys import TypeSysMixin
@@ -51,6 +53,8 @@ class Checker(
     TypeSysMixin,
     StmtsMixin,
     ExprsMixin,
+    OpsMixin,
+    ClosuresMixin,
     BuiltinsMixin,
 ):
     def __init__(self, program: A.Program, freestanding: bool = False,
