@@ -1,4 +1,4 @@
-# MiniOS (TreeOS) v4.4 — a small educational x86 operating system
+# MiniOS (old) v4.4 — a small educational x86 operating system
 
 MiniOS is a from-scratch 32-bit x86 kernel written in C and NASM assembly, small
 enough to read in an afternoon but complete enough to *actually boot*: it has its
@@ -28,7 +28,7 @@ sudo apt install build-essential gcc-multilib nasm qemu-system-x86
 # Arch:  sudo pacman -S base-devel nasm qemu-system-x86 (gcc has multilib via lib32-gcc-libs)
 # macOS: brew install nasm qemu x86_64-elf-gcc  → make CROSS=x86_64-elf-  (or i686-elf-)
 
-cd TreeOS
+cd MiniOS-old
 make            # → output/minios.img (bootable), build/kernel.elf (Multiboot)
 make test       # sanity checks on the produced binaries
 make run        # boot in QEMU (window)
@@ -105,7 +105,7 @@ a background kernel thread — proof that preemption works while you type.
 ## Layout
 
 ```
-TreeOS/
+MiniOS-old/
 ├── Bootloader.asm        two-stage BIOS bootloader (4096 bytes: MBR + 7 sectors)
 ├── entry.asm             kernel entry: header, Multiboot header, BSS clear, stack, call kernel_main
 ├── interrupts.asm        ISR/IRQ stubs, INT 0x80 stub, context switch, GDT/IDT/TR loaders, atomics
